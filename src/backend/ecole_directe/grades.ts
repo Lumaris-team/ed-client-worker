@@ -160,7 +160,7 @@ export async function EDgrades(env, informations, filter) {
     };
   }
   // Filter and organize the response
-  const filtered_note = {
+  const filtered_note: any = {
     trimestre1: {},
     trimestre2: {},
     trimestre3: {},
@@ -231,10 +231,7 @@ export async function EDgrades(env, informations, filter) {
     const debut = new Date(periode.dateDebut);
     const fin = new Date(periode.dateFin);
     const now = new Date();
-    const dateActuel =
-      now.getFullYear() + "-" +
-      String(now.getMonth() + 1).padStart(2, "0") + "-" +
-      String(now.getDate()).padStart(2, "0");
+    const dateActuel = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     if (dateActuel >= debut && dateActuel <= fin) {
       filtered_note.trimetre = periode;
       break;

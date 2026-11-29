@@ -62,7 +62,7 @@ async function completeQCMLogin(env, pending, selected) {
     },
     body: body.toString()
   });
-  const qcmJson = await resQcm.json();
+  const qcmJson: any = await resQcm.json();
   if (qcmJson.code !== 200 || !qcmJson.data?.cn || !qcmJson.data?.cv) {
     throw new Error(`Échec QCM: ${JSON.stringify(qcmJson)}`);
   }
@@ -175,7 +175,7 @@ export async function EDinformations(env, new_token) {
       isRelogin: false,
       uuid: ""
     };
-    if (Array.isArray(extraFa) && extraFa.length > 0) payload.fa = extraFa;
+    if (Array.isArray(extraFa) && extraFa.length > 0) (payload as any).fa = extraFa;
     const body = new URLSearchParams();
     body.append("data", JSON.stringify(payload));
     const res = await fetch(`https://api.ecoledirecte.com/v3/login.awp?v=${apiVersion}`, {
