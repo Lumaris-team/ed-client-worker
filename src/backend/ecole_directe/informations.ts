@@ -84,7 +84,10 @@ async function completeQCMLogin(env, pending, selected) {
   const rawSetCookie = gtkRes.headers.get("set-cookie");
   if (rawSetCookie && setCookies.length === 0) setCookies.push(rawSetCookie);
   const gtk = setCookies.map((c) => c.match(/GTK=([^;]+)/)?.[1]).find(Boolean);
-  if (!gtk) throw new Error("GTK introuvable");
+  if (!gtk) {
+    const bodyText = await gtkRes.text().catch(() => "");
+    throw new Error(`GTK introuvable (HTTP ${gtkRes.status}): ${bodyText.slice(0, 160)}`);
+  }
 
   const loginBody = new URLSearchParams();
   loginBody.append("data", JSON.stringify({
@@ -164,7 +167,10 @@ export async function EDinformations(env, new_token) {
     const rawSetCookie = gtkRes.headers.get("set-cookie");
     if (rawSetCookie && cookies.length === 0) cookies.push(rawSetCookie);
     const gtk = cookies.map((c) => c.match(/GTK=([^;]+)/)?.[1]).find(Boolean);
-    if (!gtk) throw new Error("GTK introuvable");
+    if (!gtk) {
+      const bodyText = await gtkRes.text().catch(() => "");
+      throw new Error(`GTK introuvable (HTTP ${gtkRes.status}): ${bodyText.slice(0, 160)}`);
+    }
     return { gtk, cookies };
   }
   async function login(extraFa = null) {
