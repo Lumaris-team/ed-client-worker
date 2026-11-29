@@ -41,7 +41,7 @@ export async function EDtimetable(env, informations, filter) {
       return null;
     }
   }
-  async function readResponse(response) {
+  async function readResponse(response): Promise<any> {
     const raw = await response.text();
     return {
       status: response.status,
@@ -224,7 +224,7 @@ export async function EDtimetable(env, informations, filter) {
     semaineB: {}
   };
 
-  const edt = {
+  const edt: any = {
     semaineA: {},
     semaineB: {}
   };
@@ -235,7 +235,7 @@ export async function EDtimetable(env, informations, filter) {
   for (const [nomSemaine, lundiBase] of [
     ["semaineA", lundiSemaineA],
     ["semaineB", lundiSemaineB]
-  ]) {
+  ] as [string, Date][]) {
 
     for (let i = 0; i < 6; i++) {
 

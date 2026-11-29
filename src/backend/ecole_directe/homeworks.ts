@@ -196,7 +196,7 @@ export async function EDhomeworks(env, informations, filter) {
     }
     return result.replace(/\s+/g, " ").trim();
   }
-  for (const [date, devoirs] of Object.entries(homeworks.json?.data ?? {})) {
+  for (const [date, devoirs] of Object.entries((homeworks.json?.data ?? {}) as Record<string, any[]>)) {
     homeworks.json.data[date] = devoirs.map((devoir) => ({
       ...devoir,
       contenu: stripHtml(homeworkDetails[devoir.idDevoir] ?? null),

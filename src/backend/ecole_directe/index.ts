@@ -26,7 +26,7 @@ export async function EDfunction (env, subpath, method, headers, body) {
     return await EDanswerQCM(env, body.choice)
   }
 
-  const informations = await EDinformations(env, false)
+  const informations: any = await EDinformations(env, false)
   if (informations?.qcm_required) {
     return informations
   }
