@@ -2,6 +2,7 @@ import { EDinformations, EDanswerQCM } from "./informations.js";
 import { EDgrades, EDaverages, EDnewgrades } from "./grades.js"
 import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable } from "./timetable.js"
+import { EDsubjects } from "./subjects.js"
 
 export async function EDfunction (env, subpath, method, headers, body) {
   let filter;
@@ -67,6 +68,12 @@ export async function EDfunction (env, subpath, method, headers, body) {
     method === "GET"
   ) {
     return await EDtimetable (env, informations, filter)
+  
+  } else if (
+    subpath === "subjects" &&
+    method === "GET"
+  ) {
+    return await EDsubjects (env, informations)
   
   } else {
     return "There is no ed features matching with your request"
