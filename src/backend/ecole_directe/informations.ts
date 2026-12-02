@@ -1,3 +1,4 @@
+import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 
@@ -51,7 +52,7 @@ async function completeQCMLogin(env, pending, selected) {
   body.set("data", JSON.stringify({
     choix: btoa(unescape(encodeURIComponent(selected)))
   }));
-  const resQcm = await fetch(
+  const resQcm = await edFetch(env, 
     "https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=post", {
     method: "POST",
     headers: {
@@ -68,7 +69,7 @@ async function completeQCMLogin(env, pending, selected) {
   }
 
   // Re-login with the fa factors — same payload shape as a fresh login.
-  const gtkRes = await fetch("https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=4.75.0", {
+  const gtkRes = await edFetch(env, "https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=4.75.0", {
     method: "GET",
     headers: {
       "User-Agent": userAgent,
@@ -97,7 +98,7 @@ async function completeQCMLogin(env, pending, selected) {
     uuid: "",
     fa: [{ cn: qcmJson.data.cn, cv: qcmJson.data.cv }]
   }));
-  const reloginRes = await fetch("https://api.ecoledirecte.com/v3/login.awp?v=4.75.0", {
+  const reloginRes = await edFetch(env, "https://api.ecoledirecte.com/v3/login.awp?v=4.75.0", {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -151,7 +152,7 @@ export async function EDinformations(env, new_token) {
 
   // Get the gtk and login
   async function getGtk() {
-    const gtkRes = await fetch(`https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=${apiVersion}`, {
+    const gtkRes = await edFetch(env, `https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=${apiVersion}`, {
       method: "GET",
       headers: {
         "User-Agent": userAgent,
@@ -184,7 +185,7 @@ export async function EDinformations(env, new_token) {
     if (Array.isArray(extraFa) && extraFa.length > 0) (payload as any).fa = extraFa;
     const body = new URLSearchParams();
     body.append("data", JSON.stringify(payload));
-    const res = await fetch(`https://api.ecoledirecte.com/v3/login.awp?v=${apiVersion}`, {
+    const res = await edFetch(env, `https://api.ecoledirecte.com/v3/login.awp?v=${apiVersion}`, {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
@@ -221,7 +222,7 @@ export async function EDinformations(env, new_token) {
   }
 
   // QCM 2FA — forwarded to the client, answered via EDanswerQCM.
-  const challengeRes = await fetch("https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=get", {
+  const challengeRes = await edFetch(env, "https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=get", {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",

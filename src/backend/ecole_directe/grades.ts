@@ -1,3 +1,4 @@
+import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 
@@ -53,7 +54,7 @@ export async function EDgrades(env, informations, filter) {
     };
   }
   async function postED(url, token, cookieHeader, body) {
-    return fetch(url, {
+    return edFetch(env, url, {
       method: "POST",
       headers: {
         Accept: "application/json, text/plain, */*",

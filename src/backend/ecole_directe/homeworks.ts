@@ -1,3 +1,4 @@
+import { edFetch } from "./net.js";
 export async function EDhomeworks(env, informations, filter) {
   const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0 (+https://lumaris.fr)";
   const ED_VERSION = "4.75.0";
@@ -50,7 +51,7 @@ export async function EDhomeworks(env, informations, filter) {
     };
   }
   async function postED(url, token, cookieHeader, body) {
-    return fetch(url, {
+    return edFetch(env, url, {
       method: "POST",
       headers: {
         Accept: "application/json, text/plain, */*",
@@ -258,7 +259,7 @@ export async function EDhomeworksDone(env, informations, id, done) {
     idDevoirsNonEffectues: isDone ? [] : [idNum],
   };
   const url = `https://api.ecoledirecte.com/v3/Eleves/${account.id}/cahierdetexte.awp?verbe=put`;
-  const res = await fetch(url, {
+  const res = await edFetch(env, url, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
