@@ -3,6 +3,7 @@ import { EDgrades, EDaverages, EDnewgrades } from "./grades.js"
 import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable } from "./timetable.js"
 import { EDsubjects } from "./subjects.js"
+import { EDsessionStatus, EDimportSession } from "./session.js"
 
 export async function EDfunction (env, subpath, method, headers, body) {
   let filter;
@@ -25,6 +26,14 @@ export async function EDfunction (env, subpath, method, headers, body) {
   // QCM 2FA answer relayed from the client
   if (subpath === "qcm" && method === "POST" && Number.isInteger(body?.choice)) {
     return await EDanswerQCM(env, body.choice)
+  }
+
+  // Session warmth + client-provided session import (native login relay)
+  if (subpath === "session" && method === "GET") {
+    return await EDsessionStatus(env)
+  }
+  if (subpath === "session" && method === "POST") {
+    return await EDimportSession(env, body)
   }
 
   const informations: any = await EDinformations(env, false)

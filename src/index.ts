@@ -1,4 +1,6 @@
 import { EDfunction } from "./backend/ecole_directe/index.js";
+import { EDgrades } from "./backend/ecole_directe/grades.js";
+import { EDinformations } from "./backend/ecole_directe/informations.js";
 
 // ed-client-worker — internal ÉcoleDirecte API.
 //
@@ -49,10 +51,41 @@ export default {
       return new Response(JSON.stringify(result), { headers: JSON_HEADERS });
     } catch (e) {
       console.error("ED API ERROR:", e?.stack || e);
-      return new Response(JSON.stringify({ error: e?.message || "ED error" }), {
+      const message = e?.message || "ED error";
+      // Session-cold marker: the client (e.g. iOS native login) can detect
+      // this and provide a session obtained from a non-blocked IP.
+      const sessionCold = /GTK|relais|HTTP 40[13]|login|token/i.test(message);
+      return new Response(JSON.stringify({ error: message, ed_session_cold: sessionCold }), {
         status: 500,
         headers: JSON_HEADERS,
       });
     }
+  },
+
+  // Every 30 min: keep the ED session warm and refresh grades into D1.
+  // Delegates to crons-client-worker /run?job=grades which calls back into
+  // this worker's /grades endpoint (session cache makes it cheap).
+  async scheduled(event, env, ctx) {
+    ctx.waitUntil(
+      (async () => {
+        try {
+          if (env.CRONS) {
+            const res = await env.CRONS.fetch("https://crons.internal/run?job=grades", {
+              method: "POST",
+            });
+            console.log("ED warm cron → crons-client-worker:", res.status, await res.text());
+          } else {
+            // Fallback: warm the session directly without the D1 pipeline.
+            const informations = await EDinformations(env, false);
+            if (!informations?.qcm_required) {
+              await EDgrades(env, informations, true);
+            }
+            console.log("ED warm cron: session refreshed directly");
+          }
+        } catch (e) {
+          console.error("ED warm cron failed:", e?.stack || e);
+        }
+      })()
+    );
   },
 };

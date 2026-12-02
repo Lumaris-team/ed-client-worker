@@ -8,6 +8,32 @@
   "workers_dev": false,
   "compatibility_flags": ["nodejs_compat"],
 
+  // Cron Triggers — every 30 min: keep the ED session warm and refresh
+  // grades into D1 via the internal crons-client-worker /run endpoint.
+  "triggers": {
+    "crons": ["*/30 * * * *"]
+  },
+
+  // Internal service bindings
+  "services": [
+    {
+      "binding": "CRONS",
+      "service": "crons-client-worker"
+    }
+  ],
+
+  // ED egress: ÉcoleDirecte blocks the default Workers fetch IP pool, so all
+  // ED requests go through env.EGRESS (Workers VPC → Cloudflare Gateway),
+  // which leaves via a different egress pool. Requires a Zero Trust org with
+  // the Gateway proxy enabled; edFetch() falls back to global fetch without it.
+  "vpc_networks": [
+    {
+      "binding": "EGRESS",
+      "network_id": "cf1:network",
+      "remote": true
+    }
+  ],
+
   // Observability
   "observability": {
     "enabled": true,
