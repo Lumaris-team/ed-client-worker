@@ -3,9 +3,9 @@ import { EDgrades, EDaverages, EDnewgrades } from "./grades.js"
 import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable } from "./timetable.js"
 import { EDsubjects } from "./subjects.js"
-import { EDsessionStatus, EDimportSession } from "./session.js"
+import { EDsessionStatus, EDimportSession, EDimportGtk, EDimportFull } from "./session.js"
 
-export async function EDfunction (env, subpath, method, headers, body) {
+export async function EDfunction (env, subpath, method, headers, body, ctx = null) {
   let filter;
   if (headers.get("filter") === "true") {
     filter = true;
@@ -34,6 +34,21 @@ export async function EDfunction (env, subpath, method, headers, body) {
   }
   if (subpath === "session" && method === "POST") {
     return await EDimportSession(env, body)
+  }
+
+  // Client-provided GTK → worker completes the ED login itself. Used when
+  // login.awp?gtk=1 is blocked from Worker IPs (browser grabs GTK on
+  // ecoledirecte.com where CORS allows it).
+  if (subpath === "session/gtk" && method === "POST") {
+    return await EDimportGtk(env, body)
+  }
+
+  // Full client-driven import — the browser ran the entire ED flow on
+  // ecoledirecte.com (console script) and posts back the session + raw
+  // payloads. Stores the session, refreshes D1 via cron jobs, and returns
+  // every endpoint in the usual frontend format.
+  if (subpath === "session/full" && method === "POST") {
+    return await EDimportFull(env, body, ctx)
   }
 
   const informations: any = await EDinformations(env, false)

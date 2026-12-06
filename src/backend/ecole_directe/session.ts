@@ -1,5 +1,10 @@
 import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
+import { edLogin, EDinformations } from "./informations.js";
+import { EDtimetable } from "./timetable.js";
+import { EDhomeworks } from "./homeworks.js";
+import { EDgrades, EDaverages } from "./grades.js";
+import { EDsubjects } from "./subjects.js";
 
 // Session warmth status for clients: lets the app know whether the worker
 // holds a usable ED session or whether it must provide one natively
@@ -8,12 +13,14 @@ export async function EDsessionStatus(env) {
   const tokenTime = await getCacheValue("edTokenTime");
   const token = await getCacheValue("edToken");
   const qcmPending = await getCacheValue("edQcmPending");
+  const edGtk = await getCacheValue("edGtk");
   const ageMin = tokenTime ? Math.floor(Date.now() / 60000) - Number(tokenTime) : null;
   const warm = Boolean(token?.token) && ageMin !== null && ageMin < 29;
   return {
     warm,
     age_minutes: ageMin,
     qcm_pending: Boolean(qcmPending?.token),
+    gtk_cached: Boolean(edGtk?.gtk),
     has_credentials: Boolean(env.ED_USERNAME || env.ED_USER) && Boolean(env.ED_PASSWORD),
   };
 }
@@ -71,4 +78,143 @@ export async function EDimportSession(env, body) {
   await setCacheValue("edTokenTime", Math.floor(Date.now() / 60000));
 
   return { ok: true, warm: true, eleveId: session.eleveId ?? json?.data?.accounts?.[0]?.id ?? null };
+}
+
+// Imports a GTK obtained by the client itself (browser on ecoledirecte.com —
+// CORS prevents the website from reading it, but document.cookie exposes it
+// there). The worker then performs the full login.awp POST with that GTK.
+//
+// body: {
+//   gtk:     string — GTK value, or a full cookie string containing GTK=...
+//   cookies: string[] | string — optional extra cookies (rarely needed)
+// }
+// Returns { ok, token, account } on success, or { qcm_required: true } when
+// ÉcoleDirecte answers with the 2FA challenge — the pending login is stashed
+// so the next /info call completes the QCM flow automatically.
+export async function EDimportGtk(env, body) {
+  const user = env.ED_USERNAME || env.ED_USER;
+  const password = env.ED_PASSWORD;
+  if (!user || !password) {
+    throw new Error("Identifiants ÉcoleDirecte manquants (ED_USERNAME / ED_PASSWORD)");
+  }
+
+  // Accept a bare GTK hex or any cookie string containing GTK=<value>.
+  let gtk = "";
+  const rawGtk = String(body?.gtk || "").trim();
+  const cookieMatch = rawGtk.match(/(?:^|;\s*)GTK=([^;\s]+)/i);
+  if (cookieMatch) {
+    gtk = cookieMatch[1];
+  } else if (/^[0-9a-f]{16,}$/i.test(rawGtk)) {
+    gtk = rawGtk;
+  }
+  if (!gtk) throw new Error("gtk manquant ou invalide — collez la valeur du cookie GTK (ou tout le document.cookie) depuis ecoledirecte.com");
+
+  let cookies = [];
+  const rawCookies = body?.cookies;
+  if (Array.isArray(rawCookies)) cookies = rawCookies.map((c) => String(c).trim()).filter(Boolean);
+  else if (typeof rawCookies === "string" && rawCookies.trim()) cookies = rawCookies.split(";").map((c) => c.trim()).filter(Boolean);
+  if (!cookies.some((c) => /^GTK=/i.test(c))) cookies.unshift(`GTK=${gtk}`);
+
+  // Always usable for future relogins, even before the login succeeds.
+  await setCacheValue("edGtk", { gtk, cookies });
+
+  const login = await edLogin(env, { gtk, cookies, isRelogin: false });
+
+  if (login.json?.code === 250) {
+    // 2FA required — stash the pending login so EDinformations picks it up
+    // and runs the normal QCM flow (auto-answer or client relay).
+    await setCacheValue("edPendingLogin", {
+      json: login.json,
+      gtk: login.gtk,
+      cookies: login.cookies,
+      token: login.token || login.json?.token || "",
+      at: Date.now(),
+    });
+    return { ok: false, qcm_required: true, gtk_accepted: true };
+  }
+  if (login.json?.code !== 200) {
+    throw new Error(login.json?.message || `Login failed with code ${login.json?.code}`);
+  }
+
+  const session = {
+    json: login.json,
+    gtk: login.gtk,
+    cookies: login.cookies,
+    token: login.token || login.json.token || "",
+    eleveId: login.json?.data?.accounts?.[0]?.id ?? null,
+  };
+  await setCacheValue("edToken", session);
+  await setCacheValue("edTokenTime", Math.floor(Date.now() / 60000));
+  await setCacheValue("edPendingLogin", null);
+
+  return {
+    ok: true,
+    warm: true,
+    gtk_accepted: true,
+    token: session.token ? "…" + session.token.slice(-6) : null,
+    eleveId: session.eleveId,
+    account: login.json?.data ?? null,
+  };
+}
+
+// Full client-driven import — the browser ran the whole ÉcoleDirecte flow
+// itself (console script on www.ecoledirecte.com: the only place where both
+// the user's IP and the ED CORS origin are available). Used when the worker
+// egress is blocked even for login.awp with a client-provided GTK.
+//
+// body: same session fields as EDimportSession (token, cookies, gtk,
+// eleveId, json/informations) + optional `payloads` raw ED responses kept
+// by the caller for the D1 trace.
+//
+// Side effects:
+//   - stores the session exactly like EDimportSession,
+//   - triggers the hourly cron jobs (homeworks + grades) so school_data D1
+//     is refreshed "comme d'habitude",
+//   - collects every endpoint through the normal pipeline and returns them
+//     in the exact format the frontend expects.
+export async function EDimportFull(env, body, ctx) {
+  const imported = await EDimportSession(env, body);
+
+  // Refresh school_data D1 through the same jobs the hourly cron runs.
+  if (env.CRONS) {
+    const trigger = (job) => env.CRONS
+      .fetch(`https://crons.internal/run?job=${job}`, { method: "POST" })
+      .then((r) => r.json().catch(() => ({})))
+      .catch((e) => ({ error: e?.message }));
+    const jobs = Promise.allSettled([trigger("homeworks"), trigger("grades")]);
+    if (ctx?.waitUntil) ctx.waitUntil(jobs); else await jobs;
+  }
+
+  // Collect formatted payloads through the normal pipeline. With a warm
+  // session these are cache hits; if ED also blocks data endpoints from the
+  // worker egress they come back as per-key errors and the caller still has
+  // the raw payloads it fetched itself.
+  const info: any = await EDinformations(env, false).catch((e) => ({ error: e?.message }));
+  const data: any = { info };
+  const errors: any = {};
+  const collect = async (key, fn) => {
+    try { data[key] = await fn(); }
+    catch (e) { data[key] = { error: e?.message }; errors[key] = e?.message; }
+    if (data[key]?.error) errors[key] = data[key].error;
+  };
+  if (!info?.error) {
+    await collect("timetable", () => EDtimetable(env, info, false));
+    await collect("homeworks", () => EDhomeworks(env, info, false));
+    await collect("grades", () => EDgrades(env, info, false));
+    if (!data.grades?.error) {
+      try { data.averages = EDaverages(data.grades); }
+      catch (e) { data.averages = { error: e?.message }; }
+    }
+    await collect("subjects", () => EDsubjects(env, info));
+  } else {
+    errors.info = info.error;
+  }
+
+  return {
+    ...imported,
+    full: true,
+    data,
+    errors: Object.keys(errors).length ? errors : undefined,
+    note: "Session stockée — si des endpoints répondent en erreur, ED bloque aussi les données depuis nos serveurs ; les payloads bruts restent dans la trace D1.",
+  };
 }
