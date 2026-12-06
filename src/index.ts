@@ -27,7 +27,7 @@ import { EDinformations } from "./backend/ecole_directe/informations.js";
 const JSON_HEADERS = { "Content-Type": "application/json" };
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const url = new URL(request.url);
     const method = request.method;
 
@@ -47,7 +47,7 @@ export default {
 
     try {
       const subpath = url.pathname.replace(/^\/+/, "");
-      const result = await EDfunction(env, subpath, method, request.headers, body);
+      const result = await EDfunction(env, subpath, method, request.headers, body, ctx);
       return new Response(JSON.stringify(result), { headers: JSON_HEADERS });
     } catch (e) {
       console.error("ED API ERROR:", e?.stack || e);

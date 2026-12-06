@@ -40,19 +40,118 @@ function tryAutoAnswerQCM(question, propositions, env) {
   return match || null;
 }
 
+// Fetches a fresh GTK from login.awp?gtk=1. Throws when ED refuses — callers
+// fall back to the client-provided/cached GTK (edGtk) in that case.
+async function fetchGtk(env) {
+  const userAgent = edUserAgent(env);
+  const apiVersion = "4.75.0";
+  const gtkRes = await edFetch(env, `https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=${apiVersion}`, {
+    method: "GET",
+    headers: {
+      "User-Agent": userAgent,
+      "Accept": "application/json, text/plain, */*",
+      "Referer": "https://www.ecoledirecte.com/",
+      "Origin": "https://www.ecoledirecte.com"
+    }
+  });
+  const cookies = [];
+  if (typeof gtkRes.headers.getSetCookie === "function") {
+    cookies.push(...gtkRes.headers.getSetCookie());
+  }
+  const rawSetCookie = gtkRes.headers.get("set-cookie");
+  if (rawSetCookie && cookies.length === 0) cookies.push(rawSetCookie);
+  const gtk = cookies.map((c) => c.match(/GTK=([^;]+)/)?.[1]).find(Boolean);
+  if (!gtk) {
+    const bodyText = await gtkRes.text().catch(() => "");
+    throw new Error(`GTK introuvable (HTTP ${gtkRes.status}): ${bodyText.slice(0, 160)}`);
+  }
+  return { gtk, cookies };
+}
+
+// GTK resolution order: fresh gtk=1 → cached edGtk (client-provided or from a
+// previous session). ED may block the gtk endpoint from Worker IPs while
+// still accepting logins that carry a valid GTK.
+async function getGtk(env) {
+  try {
+    const fresh = await fetchGtk(env);
+    await setCacheValue("edGtk", { gtk: fresh.gtk, cookies: fresh.cookies });
+    return fresh;
+  } catch (e) {
+    const warm = await getCacheValue("edGtk");
+    if (warm?.gtk) {
+      const cookies = Array.isArray(warm.cookies) && warm.cookies.length
+        ? warm.cookies
+        : [`GTK=${warm.gtk}`];
+      return { gtk: warm.gtk, cookies, reused: true };
+    }
+    throw e;
+  }
+}
+
+// POST login.awp with an explicit GTK — shared by fresh logins, relogins and
+// client-provided GTK sessions. Returns { json, gtk, cookies, token }.
+export async function edLogin(env, { gtk, cookies, isRelogin = false, extraFa = null }) {
+  const userAgent = edUserAgent(env);
+  const user = env.ED_USERNAME || env.ED_USER;
+  const password = env.ED_PASSWORD;
+  const apiVersion = "4.75.0";
+
+  const payload = {
+    identifiant: user,
+    motdepasse: password,
+    isRelogin,
+    uuid: ""
+  };
+  if (Array.isArray(extraFa) && extraFa.length > 0) (payload as any).fa = extraFa;
+  const body = new URLSearchParams();
+  body.append("data", JSON.stringify(payload));
+  const res = await edFetch(env, `https://api.ecoledirecte.com/v3/login.awp?v=${apiVersion}`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "User-Agent": userAgent,
+      "Accept": "application/json, text/plain, */*",
+      "Referer": "https://www.ecoledirecte.com/",
+      "Origin": "https://www.ecoledirecte.com",
+      "X-Gtk": gtk,
+      "Cookie": cookies.join("; ")
+    },
+    body: body.toString()
+  });
+  const text = await res.text();
+  let json;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    throw new Error(`Réponse login invalide: ${text.slice(0, 200)}`);
+  }
+  const tokenFromHeader = res.headers.get("x-token") || res.headers.get("X-Token") || "";
+  const token = tokenFromHeader || json.token || "";
+  return { json, gtk, cookies, token };
+}
+
+// Persists a working session so the <29min cache path and future relogins
+// reuse it instead of hitting gtk=1 every call.
+async function cacheSession(env, session) {
+  await setCacheValue("edToken", session);
+  await setCacheValue("edTokenTime", Math.floor(Date.now() / 60000));
+  if (session?.gtk) {
+    await setCacheValue("edGtk", { gtk: session.gtk, cookies: session.cookies });
+  }
+  await setCacheValue("edPendingLogin", null);
+}
+
 // Posts the chosen proposition to ÉcoleDirecte, then re-logins with the
 // returned fa factors and caches the session. Shared by the automatic and
 // manual (client-answered) QCM paths.
 async function completeQCMLogin(env, pending, selected) {
   const userAgent = edUserAgent(env);
-  const user = env.ED_USERNAME || env.ED_USER;
-  const password = env.ED_PASSWORD;
 
   const body = new URLSearchParams();
   body.set("data", JSON.stringify({
     choix: btoa(unescape(encodeURIComponent(selected)))
   }));
-  const resQcm = await edFetch(env, 
+  const resQcm = await edFetch(env,
     "https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=post", {
     method: "POST",
     headers: {
@@ -68,65 +167,20 @@ async function completeQCMLogin(env, pending, selected) {
     throw new Error(`Échec QCM: ${JSON.stringify(qcmJson)}`);
   }
 
-  // Re-login with the fa factors — same payload shape as a fresh login.
-  const gtkRes = await edFetch(env, "https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=4.75.0", {
-    method: "GET",
-    headers: {
-      "User-Agent": userAgent,
-      "Accept": "application/json, text/plain, */*",
-      "Referer": "https://www.ecoledirecte.com/",
-      "Origin": "https://www.ecoledirecte.com"
-    }
-  });
-  const setCookies = [];
-  if (typeof gtkRes.headers.getSetCookie === "function") {
-    setCookies.push(...gtkRes.headers.getSetCookie());
-  }
-  const rawSetCookie = gtkRes.headers.get("set-cookie");
-  if (rawSetCookie && setCookies.length === 0) setCookies.push(rawSetCookie);
-  const gtk = setCookies.map((c) => c.match(/GTK=([^;]+)/)?.[1]).find(Boolean);
-  if (!gtk) {
-    const bodyText = await gtkRes.text().catch(() => "");
-    throw new Error(`GTK introuvable (HTTP ${gtkRes.status}): ${bodyText.slice(0, 160)}`);
-  }
-
-  const loginBody = new URLSearchParams();
-  loginBody.append("data", JSON.stringify({
-    identifiant: user,
-    motdepasse: password,
+  // Re-login with the fa factors — GTK falls back to the cached/client one
+  // when login.awp?gtk=1 is unreachable from this egress.
+  const { gtk, cookies } = await getGtk(env);
+  const relogin = await edLogin(env, {
+    gtk, cookies,
     isRelogin: false,
-    uuid: "",
-    fa: [{ cn: qcmJson.data.cn, cv: qcmJson.data.cv }]
-  }));
-  const reloginRes = await edFetch(env, "https://api.ecoledirecte.com/v3/login.awp?v=4.75.0", {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": userAgent,
-      "Accept": "application/json, text/plain, */*",
-      "Referer": "https://www.ecoledirecte.com/",
-      "Origin": "https://www.ecoledirecte.com",
-      "X-Gtk": gtk,
-      "Cookie": setCookies.join("; ")
-    },
-    body: loginBody.toString()
+    extraFa: [{ cn: qcmJson.data.cn, cv: qcmJson.data.cv }],
   });
-  const reloginText = await reloginRes.text();
-  let reloginJson;
-  try {
-    reloginJson = JSON.parse(reloginText);
-  } catch {
-    throw new Error(`Re-login après QCM: réponse invalide ${reloginText.slice(0, 200)}`);
+  if (relogin.json.code !== 200) {
+    throw new Error(`Re-login après QCM échoué: ${JSON.stringify(relogin.json)}`);
   }
-  if (reloginJson.code !== 200) {
-    throw new Error(`Re-login après QCM échoué: ${JSON.stringify(reloginJson)}`);
-  }
-  const tokenFromHeader = reloginRes.headers.get("x-token") || reloginRes.headers.get("X-Token") || "";
-  const token = tokenFromHeader || reloginJson.token || "";
 
-  const session = { json: reloginJson, gtk, cookies: setCookies, token };
-  await setCacheValue("edToken", session);
-  await setCacheValue("edTokenTime", Math.floor(Date.now() / 60000));
+  const session = { json: relogin.json, gtk: relogin.gtk, cookies: relogin.cookies, token: relogin.token };
+  await cacheSession(env, session);
   return session;
 }
 
@@ -143,76 +197,47 @@ export async function EDinformations(env, new_token) {
   };
 
   const userAgent = edUserAgent(env);
-  const apiVersion = "4.75.0";
   const user = env.ED_USERNAME || env.ED_USER;
   const password = env.ED_PASSWORD;
   if (!user || !password) {
     throw new Error("Identifiants ÉcoleDirecte manquants (ED_USERNAME / ED_PASSWORD)");
   }
 
-  // Get the gtk and login
-  async function getGtk() {
-    const gtkRes = await edFetch(env, `https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=${apiVersion}`, {
-      method: "GET",
-      headers: {
-        "User-Agent": userAgent,
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.ecoledirecte.com/",
-        "Origin": "https://www.ecoledirecte.com"
-      }
-    });
-    const cookies = [];
-    if (typeof gtkRes.headers.getSetCookie === "function") {
-      cookies.push(...gtkRes.headers.getSetCookie());
-    }
-    const rawSetCookie = gtkRes.headers.get("set-cookie");
-    if (rawSetCookie && cookies.length === 0) cookies.push(rawSetCookie);
-    const gtk = cookies.map((c) => c.match(/GTK=([^;]+)/)?.[1]).find(Boolean);
-    if (!gtk) {
-      const bodyText = await gtkRes.text().catch(() => "");
-      throw new Error(`GTK introuvable (HTTP ${gtkRes.status}): ${bodyText.slice(0, 160)}`);
-    }
-    return { gtk, cookies };
-  }
-  async function login(extraFa = null) {
-    const { gtk, cookies } = await getGtk();
-    const payload = {
-      identifiant: user,
-      motdepasse: password,
-      isRelogin: false,
-      uuid: ""
-    };
-    if (Array.isArray(extraFa) && extraFa.length > 0) (payload as any).fa = extraFa;
-    const body = new URLSearchParams();
-    body.append("data", JSON.stringify(payload));
-    const res = await edFetch(env, `https://api.ecoledirecte.com/v3/login.awp?v=${apiVersion}`, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": userAgent,
-        "Accept": "application/json, text/plain, */*",
-        "Referer": "https://www.ecoledirecte.com/",
-        "Origin": "https://www.ecoledirecte.com",
-        "X-Gtk": gtk,
-        "Cookie": cookies.join("; ")
-      },
-      body: body.toString()
-    });
-    const text = await res.text();
-    let json;
-    try {
-      json = JSON.parse(text);
-    } catch {
-      throw new Error(`Réponse login invalide: ${text.slice(0, 200)}`);
-    }
-    const tokenFromHeader = res.headers.get("x-token") || res.headers.get("X-Token") || "";
-    const token = tokenFromHeader || json.token || "";
-    return { json, gtk, cookies, token };
+  // Resolve the first login response, in order:
+  // 1. a pending 250 login stashed by EDimportGtk (GTK provided by the client),
+  // 2. a warm relogin on the cached/client GTK (isRelogin — no gtk=1 needed),
+  // 3. a fresh gtk=1 + login (the classic path, kept as fallback).
+  let first = null;
+
+  const pendingLogin = await getCacheValue("edPendingLogin");
+  if (pendingLogin?.token && pendingLogin?.json?.code === 250 &&
+      (Date.now() - Number(pendingLogin.at || 0)) < 10 * 60 * 1000) {
+    first = pendingLogin;
+    await setCacheValue("edPendingLogin", null);
   }
 
-  const first = await login();
+  if (!first && new_token !== true) {
+    const warmGtk = await getCacheValue("edGtk");
+    if (warmGtk?.gtk) {
+      try {
+        const warmCookies = Array.isArray(warmGtk.cookies) && warmGtk.cookies.length
+          ? warmGtk.cookies
+          : [`GTK=${warmGtk.gtk}`];
+        const relogin = await edLogin(env, { gtk: warmGtk.gtk, cookies: warmCookies, isRelogin: true });
+        if ([200, 250].includes(relogin.json?.code)) first = relogin;
+      } catch { /* warm relogin failed — fall through to fresh login */ }
+    }
+  }
+
+  if (!first) {
+    const { gtk, cookies } = await getGtk(env);
+    first = await edLogin(env, { gtk, cookies, isRelogin: false });
+  }
+
   if (first.json.code === 200) {
-    return { token: first.token || first.json.token, account: first.json.data };
+    const session = { json: first.json, gtk: first.gtk, cookies: first.cookies, token: first.token || first.json.token };
+    await cacheSession(env, session);
+    return { ...session, account: first.json.data };
   }
   if (first.json.code !== 250) {
     throw new Error(first.json.message || `Login failed with code ${first.json.code}`);
