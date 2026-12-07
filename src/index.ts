@@ -53,8 +53,11 @@ export default {
       console.error("ED API ERROR:", e?.stack || e);
       const message = e?.message || "ED error";
       // Session-cold marker: the client (e.g. iOS native login) can detect
-      // this and provide a session obtained from a non-blocked IP.
-      const sessionCold = /GTK|relais|HTTP 40[13]|login|token/i.test(message);
+      // this and provide a session obtained from a non-blocked IP. Covers the
+      // whole login/QCM failure surface — GTK, relay block, bad credentials,
+      // 2FA errors — so the caller always gets the last D1 snapshot in
+      // parallel instead of a bare error.
+      const sessionCold = /GTK|relais|HTTP 40[13]|login|token|QCM|2FA|Session|identifiant|motdepasse|auth/i.test(message);
       return new Response(JSON.stringify({ error: message, ed_session_cold: sessionCold }), {
         status: 500,
         headers: JSON_HEADERS,
