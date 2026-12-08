@@ -3,7 +3,7 @@ import { EDgrades, EDaverages, EDnewgrades } from "./grades.js"
 import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable } from "./timetable.js"
 import { EDsubjects } from "./subjects.js"
-import { EDsessionStatus, EDimportSession, EDimportGtk, EDimportFull } from "./session.js"
+import { EDsessionStatus, EDimportSession, EDimportGtk, EDimportFull, EDloginCredentials } from "./session.js"
 
 export async function EDfunction (env, subpath, method, headers, body, ctx = null) {
   let filter;
@@ -25,7 +25,14 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
 
   // QCM 2FA answer relayed from the client
   if (subpath === "qcm" && method === "POST" && Number.isInteger(body?.choice)) {
-    return await EDanswerQCM(env, body.choice)
+    return await EDanswerQCM(env, body.choice, ctx)
+  }
+
+  // Manual credential login — client-supplied identifiant/mot de passe when
+  // the worker-side update fails. Logs in, caches the session, kicks the
+  // D1 refresh jobs; may return { qcm_required } like any cold session.
+  if (subpath === "session/login" && method === "POST") {
+    return await EDloginCredentials(env, body, ctx)
   }
 
   // Session warmth + client-provided session import (native login relay)
