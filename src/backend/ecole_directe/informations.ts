@@ -15,6 +15,19 @@ const norm = (s) =>
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "");
 
+// Fires the school_data D1 refresh jobs (homeworks + grades) after a fresh
+// login — the same jobs the hourly cron runs. Best-effort, never throws.
+export function triggerEdRefresh(env, ctx = null) {
+  if (!env?.CRONS) return;
+  const trigger = (job) => env.CRONS
+    .fetch(`https://crons.internal/run?job=${job}`, { method: "POST" })
+    .then((r) => r.json().catch(() => ({})))
+    .catch(() => ({}));
+  const jobs = Promise.allSettled([trigger("homeworks"), trigger("grades")]);
+  if (ctx?.waitUntil) ctx.waitUntil(jobs);
+  else jobs.catch(() => {});
+}
+
 // Tries to answer the 2FA questionnaire automatically using the account
 // secrets (BORN_DAY / BORN_MONTH / BORN_YEAR / ED_CLASS / ED_TEACHER).
 // Returns the matching proposition, or null when the question isn't handled
@@ -144,7 +157,7 @@ async function cacheSession(env, session) {
 // Posts the chosen proposition to ÉcoleDirecte, then re-logins with the
 // returned fa factors and caches the session. Shared by the automatic and
 // manual (client-answered) QCM paths.
-async function completeQCMLogin(env, pending, selected) {
+async function completeQCMLogin(env, pending, selected, ctx = null) {
   const userAgent = edUserAgent(env);
 
   const body = new URLSearchParams();
@@ -168,9 +181,15 @@ async function completeQCMLogin(env, pending, selected) {
   }
 
   // Re-login with the fa factors — GTK falls back to the cached/client one
-  // when login.awp?gtk=1 is unreachable from this egress.
+  // when login.awp?gtk=1 is unreachable from this egress. When the pending
+  // login came from a client-supplied credential refresh, those credentials
+  // are used instead of the worker secrets.
+  const lc = pending?.login;
+  const envLogin = lc?.username
+    ? { ...env, ED_USERNAME: lc.username, ED_USER: lc.username, ED_PASSWORD: lc.password, __credLogin: lc }
+    : env;
   const { gtk, cookies } = await getGtk(env);
-  const relogin = await edLogin(env, {
+  const relogin = await edLogin(envLogin, {
     gtk, cookies,
     isRelogin: false,
     extraFa: [{ cn: qcmJson.data.cn, cv: qcmJson.data.cv }],
@@ -181,6 +200,7 @@ async function completeQCMLogin(env, pending, selected) {
 
   const session = { json: relogin.json, gtk: relogin.gtk, cookies: relogin.cookies, token: relogin.token };
   await cacheSession(env, session);
+  triggerEdRefresh(env, ctx);
   return session;
 }
 
@@ -299,11 +319,14 @@ export async function EDinformations(env, new_token) {
     }
   }
 
-  // Stash the pending session so EDanswerQCM can complete the login.
+  // Stash the pending session so EDanswerQCM can complete the login. When the
+  // login attempt carried client-supplied credentials (session/login), they
+  // ride along so the post-QCM relogin uses the same account.
   await setCacheValue("edQcmPending", {
     token: first.token,
     cookies: first.cookies,
     propositions,
+    login: (env as any).__credLogin || null,
   });
 
   return {
@@ -316,7 +339,7 @@ export async function EDinformations(env, new_token) {
 // Completes a pending 2FA login: posts the user's chosen proposition back to
 // ÉcoleDirecte, then re-logins with the returned fa factors and caches the
 // session like a normal login.
-export async function EDanswerQCM(env, choiceIndex) {
+export async function EDanswerQCM(env, choiceIndex, ctx = null) {
   const pending = await getCacheValue("edQcmPending");
   if (!pending?.token || !Array.isArray(pending.propositions)) {
     throw new Error("Aucun questionnaire en attente — relancez la synchronisation");
@@ -327,7 +350,7 @@ export async function EDanswerQCM(env, choiceIndex) {
   }
 
   try {
-    const session = await completeQCMLogin(env, pending, selected);
+    const session = await completeQCMLogin(env, pending, selected, ctx);
     await setCacheValue("edQcmPending", null);
     return session;
   } catch (e) {

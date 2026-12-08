@@ -1,6 +1,6 @@
 import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
-import { edLogin, EDinformations } from "./informations.js";
+import { edLogin, EDinformations, triggerEdRefresh } from "./informations.js";
 import { EDtimetable } from "./timetable.js";
 import { EDhomeworks } from "./homeworks.js";
 import { EDgrades, EDaverages } from "./grades.js";
@@ -154,6 +154,51 @@ export async function EDimportGtk(env, body) {
     token: session.token ? "…" + session.token.slice(-6) : null,
     eleveId: session.eleveId,
     account: login.json?.data ?? null,
+  };
+}
+
+// Credential login — the client collected the ÉcoleDirecte identifiant +
+// mot de passe itself (the « Actualiser » button in Notes/Planning when the
+// worker-side update fails). Runs the standard pipeline with those
+// credentials instead of the worker secrets: fresh GTK → login.awp → QCM
+// relay when required → session cached → D1 refresh jobs kicked off.
+//
+// body: { username, password }
+// Returns { qcm_required, question, propositions } when ED asks the 2FA —
+// the client answers via POST /qcm like any other cold session.
+export async function EDloginCredentials(env, body, ctx = null) {
+  const username = String(body?.username || "").trim();
+  const password = String(body?.password || "");
+  if (!username || !password) {
+    throw new Error("Identifiant et mot de passe ÉcoleDirecte requis");
+  }
+
+  // A stale pending GTK login must not leak into this attempt.
+  await setCacheValue("edPendingLogin", null);
+
+  const envCreds: any = {
+    ...env,
+    ED_USERNAME: username,
+    ED_USER: username,
+    ED_PASSWORD: password,
+    __credLogin: { username, password },
+  };
+  // new_token forces the fresh login path (no warm-session shortcut) so the
+  // provided credentials are actually used.
+  const session: any = await EDinformations(envCreds, true);
+  if (session?.qcm_required) return session;
+  if (!session?.token) {
+    throw new Error("Session ÉcoleDirecte incomplète — aucun token retourné");
+  }
+
+  // Le processus se met en route : D1 mirrors refresh like the hourly cron.
+  triggerEdRefresh(env, ctx);
+
+  return {
+    ok: true,
+    warm: true,
+    eleveId: session.eleveId ?? session.json?.data?.accounts?.[0]?.id ?? null,
+    account: session.json?.data ?? session.account ?? null,
   };
 }
 
