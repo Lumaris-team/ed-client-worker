@@ -1,6 +1,7 @@
 import { EDfunction } from "./backend/ecole_directe/index.js";
-import { EDgrades } from "./backend/ecole_directe/grades.js";
 import { EDinformations } from "./backend/ecole_directe/informations.js";
+import { EDfileDownload } from "./backend/ecole_directe/files.js";
+import { EDsync } from "./backend/ecole_directe/sync.js";
 
 // ed-client-worker — internal ÉcoleDirecte API.
 //
@@ -47,6 +48,16 @@ export default {
 
     try {
       const subpath = url.pathname.replace(/^\/+/, "");
+      // ED cloud file download streams raw bytes — it must bypass the JSON
+      // wrapper, so it is intercepted before EDfunction.
+      if (subpath.startsWith("files/download/") && method === "GET") {
+        const informations: any = await EDinformations(env, false);
+        if (informations?.qcm_required) {
+          return new Response(JSON.stringify(informations), { headers: JSON_HEADERS });
+        }
+        const unc = decodeURIComponent(subpath.slice("files/download/".length));
+        return await EDfileDownload(env, informations, unc);
+      }
       const result = await EDfunction(env, subpath, method, request.headers, body, ctx);
       return new Response(JSON.stringify(result), { headers: JSON_HEADERS });
     } catch (e) {
@@ -65,28 +76,17 @@ export default {
     }
   },
 
-  // Every 30 min: keep the ED session warm and refresh grades into D1.
-  // Delegates to crons-client-worker /run?job=grades which calls back into
-  // this worker's /grades endpoint (session cache makes it cheap).
+  // Every 30 min: the big SYNC — keeps the ED session/token warm in cache,
+  // refreshes the school_data D1 mirrors (ed_marks, homeworks, ed_timetable)
+  // and pushes iOS notifications on new grades / cancelled courses.
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
       (async () => {
         try {
-          if (env.CRONS) {
-            const res = await env.CRONS.fetch("https://crons.internal/run?job=grades", {
-              method: "POST",
-            });
-            console.log("ED warm cron → crons-client-worker:", res.status, await res.text());
-          } else {
-            // Fallback: warm the session directly without the D1 pipeline.
-            const informations = await EDinformations(env, false);
-            if (!informations?.qcm_required) {
-              await EDgrades(env, informations, true);
-            }
-            console.log("ED warm cron: session refreshed directly");
-          }
+          const result = await EDsync(env, { force: true });
+          console.log("ED sync cron:", JSON.stringify(result));
         } catch (e) {
-          console.error("ED warm cron failed:", e?.stack || e);
+          console.error("ED sync cron failed:", e?.stack || e);
         }
       })()
     );

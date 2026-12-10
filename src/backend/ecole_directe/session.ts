@@ -213,22 +213,12 @@ export async function EDloginCredentials(env, body, ctx = null) {
 //
 // Side effects:
 //   - stores the session exactly like EDimportSession,
-//   - triggers the hourly cron jobs (homeworks + grades) so school_data D1
-//     is refreshed "comme d'habitude",
+//   - the caller (EDfunction) kicks EDsync via ctx.waitUntil, which refreshes
+//     school_data D1 and pushes notifications — same as every session import,
 //   - collects every endpoint through the normal pipeline and returns them
 //     in the exact format the frontend expects.
 export async function EDimportFull(env, body, ctx) {
   const imported = await EDimportSession(env, body);
-
-  // Refresh school_data D1 through the same jobs the hourly cron runs.
-  if (env.CRONS) {
-    const trigger = (job) => env.CRONS
-      .fetch(`https://crons.internal/run?job=${job}`, { method: "POST" })
-      .then((r) => r.json().catch(() => ({})))
-      .catch((e) => ({ error: e?.message }));
-    const jobs = Promise.allSettled([trigger("homeworks"), trigger("grades")]);
-    if (ctx?.waitUntil) ctx.waitUntil(jobs); else await jobs;
-  }
 
   // Collect formatted payloads through the normal pipeline. With a warm
   // session these are cache hits; if ED also blocks data endpoints from the

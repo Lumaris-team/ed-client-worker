@@ -1,6 +1,7 @@
 import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
+import { EDsync } from "./sync.js";
 
 const ED_USER_AGENT = "Lumaris-Dashboard/1.0 (+https://lumaris.fr)";
 
@@ -15,17 +16,13 @@ const norm = (s) =>
     .normalize("NFD")
     .replace(/[\u0300-\u036f]/g, "");
 
-// Fires the school_data D1 refresh jobs (homeworks + grades) after a fresh
-// login — the same jobs the hourly cron runs. Best-effort, never throws.
+// Kicks the big SYNC (D1 mirrors + push notifications) after a fresh login —
+// covers every login path, including auto-login inside EDinformations.
+// EDsync is throttled internally; best-effort, never throws.
 export function triggerEdRefresh(env, ctx = null) {
-  if (!env?.CRONS) return;
-  const trigger = (job) => env.CRONS
-    .fetch(`https://crons.internal/run?job=${job}`, { method: "POST" })
-    .then((r) => r.json().catch(() => ({})))
-    .catch(() => ({}));
-  const jobs = Promise.allSettled([trigger("homeworks"), trigger("grades")]);
-  if (ctx?.waitUntil) ctx.waitUntil(jobs);
-  else jobs.catch(() => {});
+  const run = () => EDsync(env).catch(() => ({}));
+  if (ctx?.waitUntil) ctx.waitUntil(run());
+  else run();
 }
 
 // Tries to answer the 2FA questionnaire automatically using the account
@@ -223,10 +220,8 @@ export async function EDinformations(env, new_token) {
     throw new Error("Identifiants ÉcoleDirecte manquants (ED_USERNAME / ED_PASSWORD)");
   }
 
-  // Resolve the first login response, in order:
-  // 1. a pending 250 login stashed by EDimportGtk (GTK provided by the client),
-  // 2. a warm relogin on the cached/client GTK (isRelogin — no gtk=1 needed),
-  // 3. a fresh gtk=1 + login (the classic path, kept as fallback).
+  // Classic flow: a pending 250 login stashed by EDimportGtk first (client GTK),
+  // otherwise a fresh gtk=1 + login.awp — same as the original worker.
   let first = null;
 
   const pendingLogin = await getCacheValue("edPendingLogin");
@@ -234,19 +229,6 @@ export async function EDinformations(env, new_token) {
       (Date.now() - Number(pendingLogin.at || 0)) < 10 * 60 * 1000) {
     first = pendingLogin;
     await setCacheValue("edPendingLogin", null);
-  }
-
-  if (!first && new_token !== true) {
-    const warmGtk = await getCacheValue("edGtk");
-    if (warmGtk?.gtk) {
-      try {
-        const warmCookies = Array.isArray(warmGtk.cookies) && warmGtk.cookies.length
-          ? warmGtk.cookies
-          : [`GTK=${warmGtk.gtk}`];
-        const relogin = await edLogin(env, { gtk: warmGtk.gtk, cookies: warmCookies, isRelogin: true });
-        if ([200, 250].includes(relogin.json?.code)) first = relogin;
-      } catch { /* warm relogin failed — fall through to fresh login */ }
-    }
   }
 
   if (!first) {

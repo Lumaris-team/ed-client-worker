@@ -4,8 +4,23 @@ import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable } from "./timetable.js"
 import { EDsubjects } from "./subjects.js"
 import { EDsessionStatus, EDimportSession, EDimportGtk, EDimportFull, EDloginCredentials } from "./session.js"
+import { EDworkspaces, EDcloudList, EDcloudMkdir, EDcloudRename, EDcloudDelete, EDcloudUpload } from "./files.js"
+import { EDsync } from "./sync.js"
 
 export async function EDfunction (env, subpath, method, headers, body, ctx = null) {
+  // After the client hands us a fresh ED session (any import/login path),
+  // kick the big SYNC in the background: session stays warm, D1 mirrors are
+  // refreshed and new-grade/cancelled-course pushes go out. Throttled inside
+  // EDsync so a burst of session calls only syncs once.
+  const withSync = async (promise) => {
+    const result = await promise;
+    if (ctx?.waitUntil && result && typeof result === "object" && !result.error && !result.qcm_required) {
+      ctx.waitUntil(
+        EDsync(env).catch((e) => console.error("ED post-session sync failed:", e?.message || e))
+      );
+    }
+    return result;
+  }
   let filter;
   if (headers.get("filter") === "true") {
     filter = true;
@@ -32,7 +47,7 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
   // the worker-side update fails. Logs in, caches the session, kicks the
   // D1 refresh jobs; may return { qcm_required } like any cold session.
   if (subpath === "session/login" && method === "POST") {
-    return await EDloginCredentials(env, body, ctx)
+    return await withSync(EDloginCredentials(env, body, ctx))
   }
 
   // Session warmth + client-provided session import (native login relay)
@@ -40,14 +55,14 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
     return await EDsessionStatus(env)
   }
   if (subpath === "session" && method === "POST") {
-    return await EDimportSession(env, body)
+    return await withSync(EDimportSession(env, body))
   }
 
   // Client-provided GTK → worker completes the ED login itself. Used when
   // login.awp?gtk=1 is blocked from Worker IPs (browser grabs GTK on
   // ecoledirecte.com where CORS allows it).
   if (subpath === "session/gtk" && method === "POST") {
-    return await EDimportGtk(env, body)
+    return await withSync(EDimportGtk(env, body))
   }
 
   // Full client-driven import — the browser ran the entire ED flow on
@@ -55,13 +70,38 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
   // payloads. Stores the session, refreshes D1 via cron jobs, and returns
   // every endpoint in the usual frontend format.
   if (subpath === "session/full" && method === "POST") {
-    return await EDimportFull(env, body, ctx)
+    return await withSync(EDimportFull(env, body, ctx))
   }
 
   const informations: any = await EDinformations(env, false)
   if (informations?.qcm_required) {
     return informations
   }
+
+  // ED Cloud + espaces de travail — listing is read-only for W scopes,
+  // mutations only apply to the student cloud (scope "E").
+  if (subpath === "files/workspaces" && method === "GET") {
+    return await EDworkspaces(env, informations)
+  }
+  if (subpath.startsWith("files/list/") && method === "GET") {
+    const seg = subpath.slice("files/list/".length).split("/");
+    const scope = seg[0]; // "E" or "W:{workspaceId}"
+    const idfolder = seg[1] ? decodeURIComponent(seg[1]) : "";
+    return await EDcloudList(env, informations, scope, idfolder)
+  }
+  if (subpath === "files/mkdir" && method === "POST") {
+    return await EDcloudMkdir(env, informations, body || {})
+  }
+  if (subpath === "files/rename" && method === "POST") {
+    return await EDcloudRename(env, informations, body || {})
+  }
+  if (subpath === "files/delete" && method === "POST") {
+    return await EDcloudDelete(env, informations, body || {})
+  }
+  if (subpath === "files/upload" && method === "POST") {
+    return await EDcloudUpload(env, informations, body, body?.get?.("parent") || "")
+  }
+
   if (
     subpath === "grades" && 
     method === "GET"

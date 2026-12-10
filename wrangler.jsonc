@@ -8,17 +8,36 @@
   "workers_dev": false,
   "compatibility_flags": ["nodejs_compat"],
 
-  // Cron Triggers — every 30 min: keep the ED session warm and refresh
-  // grades into D1 via the internal crons-client-worker /run endpoint.
+  // Cron Triggers — every 30 min: the big SYNC (session warm + school_data
+  // D1 refresh + push notifications on new grades / cancelled courses).
   "triggers": {
     "crons": ["*/30 * * * *"]
   },
+
+  // D1 mirrors refreshed by EDsync — same databases as main-client-worker /
+  // crons-client-worker (real IDs, like main-client-worker's bindings).
+  "d1_databases": [
+    {
+      "binding": "SCHOOL_DATA",
+      "database_name": "school_data",
+      "database_id": "6261427c-8962-4c0c-91e0-cb667e8f5f13"
+    },
+    {
+      "binding": "TIMETABLE",
+      "database_name": "timetable",
+      "database_id": "e90910eb-6dd0-4e5e-a6d9-88cae3759dde"
+    }
+  ],
 
   // Internal service bindings
   "services": [
     {
       "binding": "CRONS",
       "service": "crons-client-worker"
+    },
+    {
+      "binding": "AI_CLIENT",
+      "service": "ai-client-worker"
     }
   ],
 
