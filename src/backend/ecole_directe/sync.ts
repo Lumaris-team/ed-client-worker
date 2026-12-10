@@ -1,0 +1,818 @@
+// EDsync — the big SYNC cycle owned by ed-client-worker.
+//
+// Runs every 30 min via the worker's own cron trigger (keeps the ED token
+// warm in the Caches-API session cache) and right after the client pushes a
+// session (session, session/gtk, session/full, session/login).
+//
+// Each run:
+//   1. ensures the session is warm (EDinformations — token stays hot),
+//   2. refreshes the school_data D1 mirrors progressively:
+//        - grades    → ed_marks   (source='ed', is_new on first sight)
+//        - homeworks → homeworks  (signature diff, is_new/deleted flags)
+//        - timetable → ed_timetable snapshot (single row, cold-session render)
+//   3. pushes an iOS notification through crons-client-worker /run?job=notify
+//      when NEW grades or NEWLY CANCELLED courses appear. The APNs/FCM secrets
+//      stay on the crons worker — only the notification payload transits.
+//
+// Detection stores live in school_data so restarts/crons never re-notify:
+//   ed_marks.signature        — grade identity (same as EDnewgrades)
+//   ed_timetable.payload      — previous timetable grid for cancel diffs
+//   homeworks.signature       — homework content hash
+
+import { EDinformations } from "./informations.js";
+import { EDgrades } from "./grades.js";
+import { EDhomeworks } from "./homeworks.js";
+import { EDtimetable } from "./timetable.js";
+
+const PERIODS = ["trimestre1", "trimestre2", "trimestre3", "examen_blanc", "annee"];
+const PERIOD_LABELS: Record<string, string> = {
+  trimestre1: "Trimestre 1",
+  trimestre2: "Trimestre 2",
+  trimestre3: "Trimestre 3",
+  examen_blanc: "Examen blanc",
+  annee: "Année",
+};
+
+// Throttle trigger-driven runs — the cron fires every 30 min anyway and a
+// client may post several session endpoints in a row.
+const MIN_INTERVAL_MS = 5 * 60 * 1000;
+let lastRunAt = 0;
+
+// ---------- D1 table ensure ----------
+
+let marksReady = false;
+async function ensureMarksTable(db) {
+  if (marksReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS ed_marks (
+    mark_id INTEGER NOT NULL,
+    periode TEXT NOT NULL,
+    matiere TEXT NOT NULL,
+    titre TEXT,
+    note TEXT NOT NULL,
+    note_sur TEXT NOT NULL,
+    coefficient TEXT,
+    non_significatif BOOLEAN NOT NULL DEFAULT 0,
+    date TEXT,
+    date_saisie TEXT,
+    commentaire TEXT,
+    classe_moyenne TEXT,
+    classe_min TEXT,
+    classe_max TEXT,
+    source TEXT,
+    is_new BOOLEAN,
+    signature TEXT
+  )`).run();
+  for (const col of ["source TEXT", "is_new BOOLEAN", "signature TEXT", "commentaire TEXT"]) {
+    try { await db.prepare(`ALTER TABLE ed_marks ADD COLUMN ${col}`).run(); } catch { /* exists */ }
+  }
+  marksReady = true;
+}
+
+let hwReady = false;
+async function ensureHomeworksTable(db) {
+  if (hwReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS homeworks (
+    id_devoir   TEXT PRIMARY KEY,
+    date        TEXT,
+    signature   TEXT NOT NULL,
+    title       TEXT,
+    subject     TEXT,
+    done        INTEGER NOT NULL DEFAULT 0,
+    is_new      INTEGER NOT NULL DEFAULT 0,
+    deleted     INTEGER NOT NULL DEFAULT 0,
+    first_seen  TEXT NOT NULL,
+    last_seen   TEXT NOT NULL,
+    last_changed TEXT,
+    raw         TEXT,
+    content_signature TEXT,
+    prev_raw    TEXT,
+    task_change_sig TEXT
+  )`).run();
+  for (const col of ["content_signature TEXT", "prev_raw TEXT", "task_change_sig TEXT"]) {
+    try { await db.prepare(`ALTER TABLE homeworks ADD COLUMN ${col}`).run(); } catch { /* exists */ }
+  }
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_homeworks_deleted ON homeworks(deleted)").run();
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_homeworks_date ON homeworks(date)").run();
+  hwReady = true;
+}
+
+let ttReady = false;
+async function ensureTimetableTable(db) {
+  if (ttReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS ed_timetable (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    payload TEXT NOT NULL,
+    created_at TEXT NOT NULL
+  )`).run();
+  ttReady = true;
+}
+
+// ---------- helpers ----------
+
+function norm(v: any): string {
+  return String(v ?? "").trim();
+}
+
+function truthy(v: any): number {
+  return v === true || v === 1 || ["1", "true", "oui"].includes(String(v ?? "").trim().toLowerCase()) ? 1 : 0;
+}
+
+function stableStringify(value) {
+  if (value === null || typeof value !== "object") return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(",")}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(",")}}`;
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const data = new TextEncoder().encode(text);
+  const hash = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(hash)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Same identity as crons grades.ts / EDnewgrades makeNoteId.
+function makeNoteId(periode: string, matiere: string, note: any): string {
+  return [
+    norm(periode), norm(matiere), norm(note?.dateSaisie), norm(note?.date),
+    norm(note?.titre), norm(note?.note), norm(note?.noteSur),
+    norm(note?.coefficient), norm(note?.min), norm(note?.max),
+    norm(note?.significatif), norm(note?.moyenne),
+  ].join("||");
+}
+
+function flattenGrades(grades: any) {
+  const out: { periode: string; matiere: string; note: any; signature: string }[] = [];
+  if (!grades || typeof grades !== "object") return out;
+  for (const periode of PERIODS) {
+    const matieres = grades[periode];
+    if (!matieres || typeof matieres !== "object") continue;
+    for (const [matiere, notes] of Object.entries<any>(matieres)) {
+      if (!Array.isArray(notes)) continue;
+      for (const note of notes) {
+        out.push({ periode, matiere, note, signature: makeNoteId(periode, matiere, note) });
+      }
+    }
+  }
+  return out;
+}
+
+function flattenHomeworks(payload) {
+  const map = new Map<string, { devoir: any; date: string | null }>();
+  const data = payload?.data;
+  if (!data || typeof data !== "object") return map;
+  for (const [date, list] of Object.entries<any>(data)) {
+    if (!Array.isArray(list)) continue;
+    for (const devoir of list) {
+      const id = devoir?.idDevoir ?? devoir?.id;
+      if (id === null || id === undefined) continue;
+      map.set(String(id), { devoir, date });
+    }
+  }
+  return map;
+}
+
+// Deep clone minus the "done" flags — checking a devoir on ED must NOT
+// count as a content modification (otherwise every task check would fire a
+// notification + AI rewrite of the linked Lumaris task).
+const DONE_KEYS = new Set(["fait", "effectue", "done", "realise", "completed"]);
+function stripDoneFlags(value) {
+  if (Array.isArray(value)) return value.map(stripDoneFlags);
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (DONE_KEYS.has(String(k).toLowerCase())) continue;
+      out[k] = stripDoneFlags(v);
+    }
+    return out;
+  }
+  return value;
+}
+
+function extractHomeworkFields(devoir) {
+  const title =
+    devoir?.titre ?? devoir?.intitule ?? devoir?.devoir ??
+    devoir?.aFaire?.devoir ?? devoir?.matiere?.aFaire?.devoir ?? null;
+  const subject =
+    devoir?.matiere?.libelle ?? devoir?.matiere?.nom ?? devoir?.matiere ??
+    devoir?.aFaire?.matiere?.libelle ?? null;
+  const doneRaw = devoir?.fait ?? devoir?.effectue ?? devoir?.done ?? devoir?.aFaire?.fait ?? 0;
+  return {
+    title: typeof title === "string" ? title : title != null ? String(title) : null,
+    subject: typeof subject === "string" ? subject : subject != null ? String(subject) : null,
+    done: doneRaw ? 1 : 0,
+  };
+}
+
+// ---------- timetable: cancelled-course diff ----------
+
+// A course entry counts as cancelled when "annul" appears anywhere in its
+// serialized form (statut/libelle/motif field names vary across ED versions).
+function isCancelledCourse(entry: any): boolean {
+  if (!entry || typeof entry !== "object") return false;
+  if (entry.annule === true || entry.annulee === true) return true;
+  return /annul/i.test(JSON.stringify(entry));
+}
+
+function courseLabel(entry: any): string {
+  return norm(
+    entry?.libelleCourt ?? entry?.libelle ?? entry?.intitule ??
+    entry?.matiere?.libelle ?? entry?.matiere?.nom ?? "Cours"
+  );
+}
+
+// Stable identity across fetches — identifying fields only, so volatile
+// fields (statut text, timestamps) don't break the diff.
+function courseKey(entry: any): string {
+  const pick = (v: any) => norm(typeof v === "object" && v !== null ? (v.libelle ?? v.nom ?? v.id) : v);
+  return [
+    pick(entry?.debut), pick(entry?.fin),
+    pick(entry?.salle), pick(entry?.enseignant),
+    courseLabel(entry),
+  ].join("|");
+}
+
+// Returns Map<key, {label, day, week}> of cancelled courses in a timetable
+// payload ({semaineA:{lundi:[...]}, semaineB:{...}}).
+function cancelledCourses(tt: any): Map<string, { label: string; day: string; week: string }> {
+  const out = new Map<string, { label: string; day: string; week: string }>();
+  if (!tt || typeof tt !== "object") return out;
+  for (const [week, grid] of [["A", tt.semaineA], ["B", tt.semaineB]] as const) {
+    if (!grid || typeof grid !== "object") continue;
+    for (const [day, list] of Object.entries<any>(grid)) {
+      if (!Array.isArray(list)) continue;
+      for (const entry of list) {
+        if (!isCancelledCourse(entry)) continue;
+        out.set(courseKey(entry), { label: courseLabel(entry), day, week });
+      }
+    }
+  }
+  return out;
+}
+
+// ---------- push relay (crons-client-worker owns APNs/FCM secrets) ----------
+
+async function notify(env, payload: { title: string; body: string; click?: string }) {
+  if (!env.CRONS) return { skipped: "CRONS binding missing" };
+  try {
+    const res = await env.CRONS.fetch("https://crons.internal/run?job=notify", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await res.json().catch(() => ({ status: res.status }));
+  } catch (e) {
+    return { error: e?.message };
+  }
+}
+
+// ---------- D1 sync steps ----------
+
+async function syncGrades(db, grades): Promise<{ checked: number; inserted: number; fresh: any[]; seeding: boolean }> {
+  await ensureMarksTable(db);
+  const flat = flattenGrades(grades);
+  if (flat.length === 0) return { checked: 0, inserted: 0, fresh: [], seeding: false };
+
+  const { results: seenRows } = await db
+    .prepare("SELECT signature FROM ed_marks WHERE source = 'ed' AND signature IS NOT NULL")
+    .all();
+  const seen = new Set<string>((seenRows || []).map((r: any) => String(r.signature)));
+  const seeding = seen.size === 0;
+
+  const fresh = flat.filter((f) => !seen.has(f.signature));
+  if (fresh.length === 0) return { checked: flat.length, inserted: 0, fresh: [], seeding };
+
+  let markId = Number((await db.prepare("SELECT COALESCE(MAX(mark_id), 0) + 1 AS id FROM ed_marks").first())?.id) || 1;
+  const now = new Date().toISOString().slice(0, 10);
+  const statements = fresh.map((f) => {
+    const n = f.note || {};
+    const id = markId++;
+    return db.prepare(
+      `INSERT INTO ed_marks
+         (mark_id, periode, matiere, titre, note, note_sur, coefficient,
+          non_significatif, date, date_saisie, classe_moyenne, classe_min,
+          classe_max, commentaire, source, is_new, signature)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'ed', ?, ?)`
+    ).bind(
+      id, f.periode, f.matiere, norm(n.titre) || null,
+      norm(n.note) || "?", norm(n.noteSur) || "20", norm(n.coefficient) || "1",
+      truthy(n.significatif), norm(n.date) || null, norm(n.dateSaisie) || now,
+      norm(n.moyenne) || null, norm(n.min) || null, norm(n.max) || null,
+      norm(n.commentaire) || null,
+      seeding ? 0 : 1, f.signature
+    );
+  });
+  for (let i = 0; i < statements.length; i += 100) {
+    await db.batch(statements.slice(i, i + 100));
+  }
+  return { checked: flat.length, inserted: fresh.length, fresh, seeding };
+}
+
+async function syncHomeworks(db, payload): Promise<Record<string, any>> {
+  await ensureHomeworksTable(db);
+  const seen = flattenHomeworks(payload);
+  if (seen.size === 0) return { skipped_empty: 1 };
+
+  const { results: existingRows } = await db.prepare("SELECT * FROM homeworks").all();
+  const existing = new Map<string, any>((existingRows || []).map((r: any) => [String(r.id_devoir), r]));
+
+  const now = new Date().toISOString();
+  const statements = [];
+  const stats: Record<string, number> = { inserted: 0, modified: 0, deleted: 0, restored: 0, unchanged: 0 };
+  const fresh: { id: string; date: string | null; fields: any; devoir: any }[] = [];
+  // Content-level change events (done-flag toggles excluded) — drive task
+  // updates + notifications. kind: "modified" | "restored" | "deleted".
+  const changed: { id: string; kind: string; date: string | null; fields: any }[] = [];
+
+  for (const [id, { devoir, date }] of seen) {
+    const signature = await sha256Hex(stableStringify(devoir ?? {}));
+    const contentSig = await sha256Hex(stableStringify(stripDoneFlags(devoir ?? {})));
+    const fields = extractHomeworkFields(devoir);
+    const row = existing.get(id);
+
+    if (!row) {
+      statements.push(db.prepare(
+        `INSERT INTO homeworks
+           (id_devoir, date, signature, content_signature, title, subject, done, is_new, deleted,
+            first_seen, last_seen, last_changed, raw, task_change_sig)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`
+      ).bind(id, date ?? null, signature, contentSig, fields.title, fields.subject,
+             fields.done, now, now, now, stableStringify(devoir), contentSig));
+      stats.inserted++;
+      fresh.push({ id, date: date ?? null, fields, devoir });
+      continue;
+    }
+
+    const wasDeleted = Number(row.deleted) === 1;
+    const changedSig = row.signature !== signature;
+    // NULL baseline (rows created before content_signature existed, or by
+    // the crons job) → conservatively treat as a content change so a real
+    // edit is never missed; done-only toggles on seeded rows stay quiet.
+    const prevContentSig = row.content_signature ?? null;
+    const contentChanged = prevContentSig == null ? changedSig : prevContentSig !== contentSig;
+
+    if (changedSig || wasDeleted) {
+      // task_change_sig is reset only on a REAL content change (or a
+      // restore) → the drain below pushes exactly those to the linked task.
+      const resetTaskSig = contentChanged || wasDeleted ? "" : (row.task_change_sig ?? null);
+      statements.push(db.prepare(
+        `UPDATE homeworks SET
+           date = ?, signature = ?, content_signature = ?, prev_raw = ?,
+           title = ?, subject = ?, done = ?,
+           is_new = 1, deleted = 0, last_seen = ?, last_changed = ?, raw = ?,
+           task_change_sig = ?
+         WHERE id_devoir = ?`
+      ).bind(date ?? null, signature, contentSig,
+             (contentChanged || wasDeleted) ? row.raw : (row.prev_raw ?? null),
+             fields.title, fields.subject,
+             fields.done, now, now, stableStringify(devoir), resetTaskSig, id));
+      if (wasDeleted) stats.restored++; else stats.modified++;
+      if (contentChanged || wasDeleted) {
+        changed.push({ id, kind: wasDeleted ? "restored" : "modified", date: date ?? null, fields });
+      }
+    } else {
+      statements.push(db.prepare(
+        "UPDATE homeworks SET last_seen = ?, content_signature = COALESCE(content_signature, ?), task_change_sig = COALESCE(task_change_sig, ?) WHERE id_devoir = ?"
+      ).bind(now, contentSig, contentSig, id));
+      stats.unchanged++;
+    }
+  }
+
+  for (const [id, row] of existing) {
+    if (!seen.has(id) && Number(row.deleted) !== 1) {
+      statements.push(db.prepare(
+        "UPDATE homeworks SET is_new = 1, deleted = 1, last_changed = ?, task_change_sig = '' WHERE id_devoir = ?"
+      ).bind(now, id));
+      stats.deleted++;
+      changed.push({
+        id, kind: "deleted", date: row.date ?? null,
+        fields: extractHomeworkFields(safeJsonParse(row.raw)),
+      });
+    }
+  }
+
+  for (let i = 0; i < statements.length; i += 100) {
+    await db.batch(statements.slice(i, i + 100));
+  }
+  return { ...stats, fresh, changed } as any;
+}
+
+function safeJsonParse(s) {
+  try { return s ? JSON.parse(s) : null; } catch { return null; }
+}
+
+// ---------- Lumaris task creation for new devoirs ----------
+
+const TASK_TABLES = ["tasks", "repeat_tasks", "events", "repeat_events", "trash_tasks", "trash_events"];
+
+// Turns a brand-new ED devoir into a Lumaris task (validated=false → the
+// « Devoirs » review queue). Fields are enriched by ai-client-worker
+// (AI Search over all workspace D1s + model); on failure a minimal row is
+// still created so the devoir is never lost.
+async function createTaskFromHomework(env, tdb, item): Promise<boolean> {
+  const hwId = String(item.id);
+  // Dedup: one Lumaris task per ED devoir, ever.
+  const dup = await tdb.prepare("SELECT task_id FROM tasks WHERE homeworks_id = ? LIMIT 1").bind(hwId).first();
+  if (dup) return false;
+
+  let fields: any = {};
+  let evaluation = false;
+  if (env.AI_CLIENT) {
+    try {
+      const res = await env.AI_CLIENT.fetch(new Request("https://ai.internal/enrich-homework", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          id_devoir: item.id,
+          title: item.fields?.title,
+          subject: item.fields?.subject,
+          date: item.date,
+          content: typeof item.devoir === "object" ? (item.devoir?.contenu ?? "") : "",
+        }),
+      }));
+      const data: any = await res.json().catch(() => ({}));
+      if (data?.ok && data.fields && typeof data.fields === "object") {
+        fields = data.fields;
+        evaluation = data.evaluation === true;
+      }
+    } catch { /* fall through to minimal fields */ }
+  }
+
+  if (!fields.title) fields.title = item.fields?.title || "Devoir";
+  fields.is_homework = 1;
+  fields.scope = "school";
+  fields.homeworks_id = hwId;
+  fields.validated = 0;
+  fields.path = fields.path || "/";
+  if (!fields.remind_date && item.date) {
+    fields.remind_date = `${String(item.date).slice(0, 10)}T12:00:00`;
+  }
+  const ad: any = {
+    ed_homework_id: hwId,
+    suggested_from: "ed-auto",
+    ed_sync: true, // checking the task checks the devoir on ÉcoleDirecte
+  };
+  if (evaluation) ad.ed_evaluation = true;
+  fields.additional_data = JSON.stringify(ad);
+
+  // validated column is created lazily by main-client-worker — make sure it
+  // exists here too or the INSERT below would silently drop the flag.
+  try { await tdb.prepare("ALTER TABLE tasks ADD COLUMN validated INTEGER").run(); } catch { /* exists */ }
+
+  let max = 0;
+  for (const t of TASK_TABLES) {
+    try {
+      const r = await tdb.prepare(`SELECT COALESCE(MAX(task_id), 0) AS m FROM ${t}`).first();
+      max = Math.max(max, Number(r?.m) || 0);
+    } catch { /* table may not exist */ }
+  }
+
+  const { results: cols } = await tdb.prepare("PRAGMA table_info(tasks)").all();
+  const names = new Set((cols || []).map((c: any) => c.name));
+  const entries = Object.entries({ ...fields, task_id: max + 1, validated: 0 })
+    .filter(([k]) => names.has(k));
+  if (!entries.length) return false;
+  const keys = entries.map(([k]) => k);
+  await tdb.prepare(
+    `INSERT INTO tasks (${keys.join(", ")}) VALUES (${keys.map(() => "?").join(", ")})`
+  ).bind(...entries.map(([, v]) => v)).run();
+  return true;
+}
+
+// Drains the backlog of ED devoirs flagged is_new=1 that have no Lumaris
+// task yet (dedup by homeworks_id). Runs every cycle so failed creations and
+// >20-devoir bursts are retried on the next pass; capped per cycle to stay
+// inside cron CPU limits.
+async function createTasksForHomeworks(env, db): Promise<any> {
+  const tdb = env.TIMETABLE;
+  if (!tdb) return { skipped: "TIMETABLE binding missing" };
+  try {
+    const { results: pending } = await db.prepare(
+      "SELECT id_devoir, date, title, subject, raw, content_signature FROM homeworks WHERE is_new = 1 AND deleted = 0 ORDER BY date LIMIT 60"
+    ).all();
+    if (!pending?.length) return { pending: 0 };
+
+    const { results: linked } = await tdb.prepare(
+      "SELECT homeworks_id FROM tasks WHERE homeworks_id IS NOT NULL AND homeworks_id != ''"
+    ).all();
+    const linkedIds = new Set((linked || []).map((r: any) => String(r.homeworks_id)));
+
+    let created = 0, skipped = 0, failed = 0;
+    for (const row of pending) {
+      if (created >= 20) break;
+      const hwId = String(row.id_devoir);
+      if (linkedIds.has(hwId)) { skipped++; continue; }
+      let devoir: any = null;
+      try { devoir = row.raw ? JSON.parse(row.raw) : null; } catch { devoir = null; }
+      const fields = extractHomeworkFields(devoir);
+      try {
+        if (await createTaskFromHomework(env, tdb, {
+          id: hwId, date: row.date, fields, devoir,
+        })) {
+          created++; linkedIds.add(hwId);
+          // Fresh task already reflects the latest devoir — mark the change
+          // as pushed so the update drain doesn't rewrite it needlessly.
+          await db.prepare(
+            "UPDATE homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
+          ).bind(hwId).run().catch(() => {});
+        } else skipped++;
+      } catch (e: any) {
+        failed++;
+        console.error(`EDsync task creation failed for devoir ${hwId}:`, e?.message || e);
+      }
+    }
+    return { pending: pending.length, created, skipped, failed };
+  } catch (e: any) {
+    return { error: e?.message || "task drain failed" };
+  }
+}
+
+// ---------- Lumaris task updates on devoir modification / deletion ----------
+
+// Fields copied into the AI prompt as "current task content".
+const TASK_SNAPSHOT_KEYS = [
+  "title", "text_body", "remind_date", "duration", "steps", "learn_method",
+  "subject_id", "chapter_id", "methods_id", "priority_id", "attention_level_id",
+  "done", "validated",
+];
+
+// Pushes one homework change into its linked Lumaris task: validated=0 +
+// AI-rewritten content (previous task + previous/new ED devoir). On AI
+// failure the task is still un-validated and flagged so nothing is lost.
+async function applyHomeworkTaskUpdate(env, tdb, hw, task): Promise<string> {
+  const hwId = String(hw.id_devoir);
+  const deleted = Number(hw.deleted) === 1;
+  const kind = deleted ? "deleted" : "modified";
+
+  const prevTask: any = {};
+  for (const k of TASK_SNAPSHOT_KEYS) {
+    if (task[k] !== undefined && task[k] !== null) prevTask[k] = task[k];
+  }
+
+  let fields: any = {};
+  let evaluation: boolean | null = null;
+  let summary = "";
+  if (env.AI_CLIENT) {
+    try {
+      const res = await env.AI_CLIENT.fetch(new Request("https://ai.internal/update-homework-task", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          kind,
+          title: hw.title,
+          subject: hw.subject,
+          date: hw.date,
+          previous_task: prevTask,
+          previous_devoir: deleted ? safeJsonParse(hw.raw) : safeJsonParse(hw.prev_raw),
+          new_devoir: deleted ? null : safeJsonParse(hw.raw),
+        }),
+      }));
+      const data: any = await res.json().catch(() => ({}));
+      if (data?.ok && data.fields && typeof data.fields === "object") {
+        fields = data.fields;
+        evaluation = typeof data.evaluation === "boolean" ? data.evaluation : null;
+        summary = String(data.change_summary || "").slice(0, 500);
+      }
+    } catch { /* fall through — validated=0 + flag still applied below */ }
+  }
+
+  const ad = safeJsonParse(task.additional_data) || {};
+  ad.ed_change = {
+    at: new Date().toISOString(),
+    kind,
+    summary: summary || (env.AI_CLIENT ? "contenu non mis à jour (IA indisponible)" : "IA non configurée"),
+    hw: hwId,
+  };
+  if (evaluation === true) ad.ed_evaluation = true;
+  else if (evaluation === false) ad.ed_evaluation = false;
+
+  const { results: cols } = await tdb.prepare("PRAGMA table_info(tasks)").all();
+  const names = new Set((cols || []).map((c: any) => c.name));
+  names.delete("task_id"); // never overwrite the primary key
+  const entries = Object.entries({ ...fields, validated: 0, additional_data: JSON.stringify(ad) })
+    .filter(([k]) => names.has(k));
+  if (!entries.length) return "skipped";
+  const sets = entries.map(([k]) => `${k} = ?`);
+  await tdb.prepare(
+    `UPDATE tasks SET ${sets.join(", ")} WHERE task_id = ?`
+  ).bind(...entries.map(([, v]) => v), task.task_id).run();
+  return summary ? "updated" : "flagged";
+}
+
+// Drains homework rows whose linked task hasn't received the latest ED
+// change yet (task_change_sig != content_signature). Runs every cycle —
+// capped so bursts trickle over successive syncs. Rows with no linked task
+// are marked done immediately: a task created later gets fresh content anyway.
+async function drainHomeworkTaskUpdates(env, db): Promise<any> {
+  const tdb = env.TIMETABLE;
+  if (!tdb) return { skipped: "TIMETABLE binding missing" };
+  try {
+    const { results: pending } = await db.prepare(
+      `SELECT id_devoir, date, title, subject, raw, prev_raw, deleted, content_signature
+       FROM homeworks
+       WHERE task_change_sig IS NOT NULL AND task_change_sig != content_signature
+       ORDER BY last_changed LIMIT 60`
+    ).all();
+    if (!pending?.length) return { pending: 0 };
+
+    let updated = 0, flagged = 0, noTask = 0, failed = 0;
+    for (const hw of pending) {
+      if (updated + flagged >= 8) break; // AI budget per cycle
+      const hwId = String(hw.id_devoir);
+      try {
+        const task = await tdb.prepare(
+          "SELECT * FROM tasks WHERE homeworks_id = ? LIMIT 1"
+        ).bind(hwId).first();
+        if (!task) {
+          noTask++;
+          await db.prepare(
+            "UPDATE homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
+          ).bind(hwId).run().catch(() => {});
+          continue;
+        }
+        const outcome = await applyHomeworkTaskUpdate(env, tdb, hw, task);
+        if (outcome === "updated") updated++;
+        else if (outcome === "flagged") flagged++;
+        else failed++;
+        await db.prepare(
+          "UPDATE homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
+        ).bind(hwId).run().catch(() => {});
+      } catch (e: any) {
+        failed++;
+        console.error(`EDsync task update failed for devoir ${hwId}:`, e?.message || e);
+      }
+    }
+    return { pending: pending.length, updated, flagged, no_task: noTask, failed };
+  } catch (e: any) {
+    return { error: e?.message || "task update drain failed" };
+  }
+}
+
+// Stores the timetable snapshot (same single-row format main-client-worker
+// writes) and returns the courses that are NEWLY cancelled vs the previous
+// snapshot — i.e. present+cancelled now, absent-or-not-cancelled before.
+async function syncTimetable(db, tt): Promise<{ stored: boolean; newlyCancelled: { label: string; day: string }[] }> {
+  await ensureTimetableTable(db);
+
+  const prev = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
+  let prevCancelled = new Map<string, any>();
+  if (prev?.payload) {
+    try { prevCancelled = cancelledCourses(JSON.parse(prev.payload)); } catch { /* corrupt row */ }
+  }
+
+  await db.prepare(
+    "INSERT INTO ed_timetable (id, payload, created_at) VALUES (1, ?, ?) " +
+    "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at"
+  ).bind(JSON.stringify({ semaineA: tt.semaineA, semaineB: tt.semaineB }), new Date().toISOString()).run();
+
+  const nowCancelled = cancelledCourses(tt);
+  const newlyCancelled: { label: string; day: string }[] = [];
+  for (const [key, info] of nowCancelled) {
+    if (!prevCancelled.has(key)) newlyCancelled.push({ label: info.label, day: info.day });
+  }
+  return { stored: true, newlyCancelled };
+}
+
+// ---------- main entry ----------
+
+export async function EDsync(env, opts: { force?: boolean } = {}) {
+  const now = Date.now();
+  if (!opts.force && lastRunAt && now - lastRunAt < MIN_INTERVAL_MS) {
+    return { skipped: "throttled" };
+  }
+  lastRunAt = now;
+
+  const db = env.SCHOOL_DATA;
+  if (!db) return { skipped: "SCHOOL_DATA binding missing" };
+
+  // 1. Warm session — refreshes edToken/edGtk/edTokenTime in the cache.
+  const informations: any = await EDinformations(env, false).catch((e) => ({ error: e?.message }));
+  if (!informations || informations.error || informations.qcm_required) {
+    lastRunAt = 0; // don't throttle retries after a cold session
+    return {
+      skipped: informations?.qcm_required ? "qcm_required" : (informations?.error || "no session"),
+    };
+  }
+
+  const result: any = { warmed: true };
+
+  // 2. Fetch the three feeds in parallel (each is a warm-cache ED call).
+  const [gradesRes, hwRes, ttRes] = await Promise.allSettled([
+    EDgrades(env, informations, true),
+    EDhomeworks(env, informations, true),
+    EDtimetable(env, informations, true),
+  ]);
+
+  const grades: any = gradesRes.status === "fulfilled" ? gradesRes.value : { error: gradesRes.reason?.message };
+  const homeworks: any = hwRes.status === "fulfilled" ? hwRes.value : { error: hwRes.reason?.message };
+  const timetable: any = ttRes.status === "fulfilled" ? ttRes.value : { error: ttRes.reason?.message };
+
+  // 3a. Grades → ed_marks + notification payload.
+  let freshGrades: any[] = [];
+  let gradesSeeding = false;
+  if (grades && typeof grades === "object" && !grades.error && (grades.trimestre1 || grades.trimestre2 || grades.trimestre3 || grades.annee || grades.examen_blanc)) {
+    try {
+      const g = await syncGrades(db, grades);
+      result.grades = { checked: g.checked, inserted: g.inserted };
+      freshGrades = g.fresh;
+      gradesSeeding = g.seeding;
+    } catch (e) {
+      result.grades = { error: e?.message };
+    }
+  } else {
+    result.grades = { skipped: grades?.error || "empty or invalid feed" };
+  }
+
+  // 3b. Homeworks → homeworks table + Lumaris tasks for brand-new devoirs,
+  // then push modifications/deletions into the linked tasks.
+  let hwChanged: any[] = [];
+  if (homeworks && typeof homeworks === "object" && !homeworks.error) {
+    try {
+      const hw = await syncHomeworks(db, homeworks);
+      result.homeworks = { inserted: hw.inserted, modified: hw.modified, deleted: hw.deleted, restored: hw.restored, unchanged: hw.unchanged };
+      hwChanged = Array.isArray(hw.changed) ? hw.changed : [];
+      result.homeworks.tasks = await createTasksForHomeworks(env, db);
+      result.homeworks.updates = await drainHomeworkTaskUpdates(env, db);
+    } catch (e) {
+      result.homeworks = { error: e?.message };
+    }
+  } else {
+    result.homeworks = { skipped: homeworks?.error || "empty or invalid feed" };
+  }
+
+  // 3c. Timetable → ed_timetable snapshot + cancelled-course diff.
+  let newlyCancelled: { label: string; day: string }[] = [];
+  if (timetable && typeof timetable === "object" && !timetable.error && timetable.semaineA && timetable.semaineB) {
+    try {
+      const t = await syncTimetable(db, timetable);
+      result.timetable = { stored: t.stored, cancelled: t.newlyCancelled.length };
+      newlyCancelled = t.newlyCancelled;
+    } catch (e) {
+      result.timetable = { error: e?.message };
+    }
+  } else {
+    result.timetable = { skipped: timetable?.error || "empty or invalid feed" };
+  }
+
+  // 4. Notifications — new grades and/or newly cancelled courses.
+  const notifications: any[] = [];
+  if (!gradesSeeding && freshGrades.length > 0) {
+    const lines = freshGrades.slice(0, 8).map((f) => {
+      const n = f.note || {};
+      const score = `${norm(n.note) || "?"}/${norm(n.noteSur) || "20"}`;
+      const title = norm(n.titre) ? ` — ${norm(n.titre)}` : "";
+      return `${f.matiere} : ${score}${title} (${PERIOD_LABELS[f.periode] || f.periode})`;
+    });
+    if (freshGrades.length > 8) lines.push(`… et ${freshGrades.length - 8} autre${freshGrades.length - 8 > 1 ? "s" : ""}`);
+    notifications.push({
+      title: freshGrades.length === 1 ? "Nouvelle note" : `${freshGrades.length} nouvelles notes`,
+      body: lines.join("\n"),
+      click: "lumaris://notes",
+    });
+  }
+  // Devoirs modified/restored or deleted on ÉcoleDirecte → notification.
+  const hwEdited = hwChanged.filter((c) => c.kind !== "deleted");
+  const hwDeleted = hwChanged.filter((c) => c.kind === "deleted");
+  const hwLine = (c: any) => {
+    const f = c.fields || {};
+    const parts = [f.title || "Devoir", f.subject, c.date ? String(c.date).slice(0, 10) : null].filter(Boolean);
+    return parts.join(" — ");
+  };
+  if (hwEdited.length > 0) {
+    const lines = hwEdited.slice(0, 8).map(hwLine);
+    if (hwEdited.length > 8) lines.push(`… et ${hwEdited.length - 8} autre${hwEdited.length - 8 > 1 ? "s" : ""}`);
+    notifications.push({
+      title: hwEdited.length === 1 ? "Devoir modifié" : `${hwEdited.length} devoirs modifiés`,
+      body: lines.join("\n"),
+      click: "lumaris://homeworks",
+    });
+  }
+  if (hwDeleted.length > 0) {
+    const lines = hwDeleted.slice(0, 8).map(hwLine);
+    if (hwDeleted.length > 8) lines.push(`… et ${hwDeleted.length - 8} autre${hwDeleted.length - 8 > 1 ? "s" : ""}`);
+    notifications.push({
+      title: hwDeleted.length === 1 ? "Devoir supprimé" : `${hwDeleted.length} devoirs supprimés`,
+      body: lines.join("\n"),
+      click: "lumaris://homeworks",
+    });
+  }
+  if (newlyCancelled.length > 0) {
+    const lines = newlyCancelled.slice(0, 8).map((c) => `${c.label} — ${c.day}`);
+    if (newlyCancelled.length > 8) lines.push(`… et ${newlyCancelled.length - 8} autre${newlyCancelled.length - 8 > 1 ? "s" : ""}`);
+    notifications.push({
+      title: newlyCancelled.length === 1 ? "Cours annulé" : `${newlyCancelled.length} cours annulés`,
+      body: lines.join("\n"),
+      click: "lumaris://emploi-du-temps",
+    });
+  }
+
+  if (notifications.length > 0) {
+    result.notify = [];
+    for (const n of notifications) {
+      result.notify.push(await notify(env, n));
+    }
+  } else {
+    result.notify = { skipped: "no new events" };
+  }
+
+  return result;
+}
