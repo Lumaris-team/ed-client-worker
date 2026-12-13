@@ -127,7 +127,8 @@ export async function EDimportGtk(env, body) {
       json: login.json,
       gtk: login.gtk,
       cookies: login.cookies,
-      token: login.token || login.json?.token || "",
+      token: login.token || login.json?.token || login.json?.data?.token || "",
+      twoFaToken: login.twoFaToken || "",
       at: Date.now(),
     });
     return { ok: false, qcm_required: true, gtk_accepted: true };

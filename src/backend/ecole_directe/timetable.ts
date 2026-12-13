@@ -1,7 +1,7 @@
 import { edFetch } from "./net.js";
 export async function EDtimetable(env, informations, filter) {
-  const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0 (+https://lumaris.fr)";
-  const ED_VERSION = "4.75.0";
+  const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0";
+  const ED_VERSION = "4.101.4";
   function normalizeCookieHeader(rawCookies) {
     if (!rawCookies) return "";
     const text = Array.isArray(rawCookies)

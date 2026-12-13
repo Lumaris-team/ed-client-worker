@@ -11,7 +11,7 @@ import { setCacheValue } from "../cache/set.js";
 //   download       : /v3/telechargement.awp?verbe=get (urlencoded fields)
 // Nodes are identified by their UNC path (\{RNE}\E\{id}\… / \{RNE}\W\{id}\…).
 
-const ED_VERSION = "4.75.0";
+const ED_VERSION = "4.101.4";
 
 function sessionParts(informations) {
   const source = informations?.resp ?? informations?.json ?? informations ?? {};
@@ -36,7 +36,7 @@ async function edCall(env, url, { token, cookieHeader }, verb, payload, extraPar
     headers: {
       "Accept": "application/json, text/plain, */*",
       "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": env.USER_AGENT || "Lumaris-Dashboard/1.0 (+https://lumaris.fr)",
+      "User-Agent": env.USER_AGENT || "Lumaris-Dashboard/1.0",
       "X-Token": token || "",
       "X-Version": ED_VERSION,
       ...(cookieHeader ? { Cookie: cookieHeader } : {}),
@@ -239,7 +239,7 @@ export async function EDcloudUpload(env, informations, formData, dest) {
   const res = await edFetch(env, u.toString(), {
     method: "POST",
     headers: {
-      "User-Agent": env.USER_AGENT || "Lumaris-Dashboard/1.0 (+https://lumaris.fr)",
+      "User-Agent": env.USER_AGENT || "Lumaris-Dashboard/1.0",
       "X-Token": s.token || "",
       "X-Version": ED_VERSION,
       ...(s.cookieHeader ? { Cookie: s.cookieHeader } : {}),
@@ -283,7 +283,7 @@ export async function EDfileDownload(env, informations, unc) {
       method: "POST",
       headers: {
         "Content-Type": "application/x-www-form-urlencoded",
-        "User-Agent": env.USER_AGENT || "Lumaris-Dashboard/1.0 (+https://lumaris.fr)",
+        "User-Agent": env.USER_AGENT || "Lumaris-Dashboard/1.0",
         "X-Token": s.token || "",
         "X-Version": ED_VERSION,
         ...(s.cookieHeader ? { Cookie: s.cookieHeader } : {}),
