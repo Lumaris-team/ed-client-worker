@@ -3,7 +3,7 @@ import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 import { EDsync } from "./sync.js";
 
-const ED_USER_AGENT = "Lumaris-Dashboard/1.0 (+https://lumaris.fr)";
+const ED_USER_AGENT = "Lumaris-Dashboard/1.0";
 
 function edUserAgent(env) {
   return env.USER_AGENT || ED_USER_AGENT;
@@ -52,9 +52,13 @@ function tryAutoAnswerQCM(question, propositions, env) {
 
 // Fetches a fresh GTK from login.awp?gtk=1. Throws when ED refuses — callers
 // fall back to the client-provided/cached GTK (edGtk) in that case.
+// Version de l'app mobile ED — le serveur l'exige à jour sur les endpoints
+// sensibles (doubleauth refuse les tokens émis sous une version trop ancienne).
+const ED_APP_VERSION = "4.101.4";
+
 async function fetchGtk(env) {
   const userAgent = edUserAgent(env);
-  const apiVersion = "4.75.0";
+  const apiVersion = ED_APP_VERSION;
   const gtkRes = await edFetch(env, `https://api.ecoledirecte.com/v3/login.awp?gtk=1&v=${apiVersion}`, {
     method: "GET",
     headers: {
@@ -100,18 +104,23 @@ async function getGtk(env) {
 
 // POST login.awp with an explicit GTK — shared by fresh logins, relogins and
 // client-provided GTK sessions. Returns { json, gtk, cookies, token }.
-export async function edLogin(env, { gtk, cookies, isRelogin = false, extraFa = null }) {
+export async function edLogin(env, { gtk, cookies, isRelogin = false, extraFa = null, cn = null, cv = null }) {
   const userAgent = edUserAgent(env);
   const user = env.ED_USERNAME || env.ED_USER;
   const password = env.ED_PASSWORD;
-  const apiVersion = "4.75.0";
+  const apiVersion = ED_APP_VERSION;
 
-  const payload = {
+  const payload: any = {
     identifiant: user,
     motdepasse: password,
-    isRelogin,
+    isReLogin: isRelogin,
     uuid: ""
   };
+  // Le client web envoie cn/cv à la fois au niveau racine du payload ET dans
+  // fa[] — n'envoyer que fa[] fait rejeter le challenge (« identifiants
+  // invalides ») même avec la bonne réponse.
+  if (cn) payload.cn = cn;
+  if (cv) payload.cv = cv;
   if (Array.isArray(extraFa) && extraFa.length > 0) (payload as any).fa = extraFa;
   const body = new URLSearchParams();
   body.append("data", JSON.stringify(payload));
@@ -136,8 +145,12 @@ export async function edLogin(env, { gtk, cookies, isRelogin = false, extraFa = 
     throw new Error(`Réponse login invalide: ${text.slice(0, 200)}`);
   }
   const tokenFromHeader = res.headers.get("x-token") || res.headers.get("X-Token") || "";
-  const token = tokenFromHeader || json.token || "";
-  return { json, gtk, cookies, token };
+  const token = tokenFromHeader || json.token || json?.data?.token || "";
+  // X-Token tourne à chaque réponse et le login 250 émet un 2FA-Token que
+  // doubleauth exige — capturés pour la suite du flow (comme captureAuthHeaders).
+  const twoFaToken = res.headers.get("2fa-token") || res.headers.get("2FA-Token") || "";
+  const xGtkHeader = res.headers.get("x-gtk") || res.headers.get("X-GTK") || "";
+  return { json, gtk, cookies, token, twoFaToken, xGtk: xGtkHeader || gtk };
 }
 
 // Persists a working session so the <29min cache path and future relogins
@@ -156,20 +169,27 @@ async function cacheSession(env, session) {
 // manual (client-answered) QCM paths.
 async function completeQCMLogin(env, pending, selected, ctx = null) {
   const userAgent = edUserAgent(env);
+  const apiVersion = ED_APP_VERSION;
+
+  const qcmHeaders: Record<string, string> = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Accept": "application/json, text/plain, */*",
+    "User-Agent": userAgent,
+    "X-Token": pending.token,
+    "Cookie": (pending.cookies || []).join("; "),
+  };
+  // Le 2FA-Token émis par le login 250 (ou renouvelé par verbe=get) est exigé
+  // sur doubleauth — sans lui ED répond 520 « token invalide ».
+  if (pending.twoFaToken) qcmHeaders["2FA-Token"] = pending.twoFaToken;
 
   const body = new URLSearchParams();
   body.set("data", JSON.stringify({
     choix: btoa(unescape(encodeURIComponent(selected)))
   }));
   const resQcm = await edFetch(env,
-    "https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=post", {
+    `https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=post&v=${apiVersion}`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "X-Token": pending.token,
-      "Cookie": (pending.cookies || []).join("; "),
-      "User-Agent": userAgent
-    },
+    headers: qcmHeaders,
     body: body.toString()
   });
   const qcmJson: any = await resQcm.json();
@@ -177,10 +197,9 @@ async function completeQCMLogin(env, pending, selected, ctx = null) {
     throw new Error(`Échec QCM: ${JSON.stringify(qcmJson)}`);
   }
 
-  // Re-login with the fa factors — GTK falls back to the cached/client one
-  // when login.awp?gtk=1 is unreachable from this egress. When the pending
-  // login came from a client-supplied credential refresh, those credentials
-  // are used instead of the worker secrets.
+  // Re-login avec les facteurs cn/cv — à la fois au niveau racine du payload
+  // et dans fa[] (comme le client web) — plus un GTK frais. Les credentials
+  // viennent du pending quand le login portait des identifiants client.
   const lc = pending?.login;
   const envLogin = lc?.username
     ? { ...env, ED_USERNAME: lc.username, ED_USER: lc.username, ED_PASSWORD: lc.password, __credLogin: lc }
@@ -189,7 +208,9 @@ async function completeQCMLogin(env, pending, selected, ctx = null) {
   const relogin = await edLogin(envLogin, {
     gtk, cookies,
     isRelogin: false,
-    extraFa: [{ cn: qcmJson.data.cn, cv: qcmJson.data.cv }],
+    cn: qcmJson.data.cn,
+    cv: qcmJson.data.cv,
+    extraFa: [{ cn: qcmJson.data.cn, cv: qcmJson.data.cv, uniq: false }],
   });
   if (relogin.json.code !== 200) {
     throw new Error(`Re-login après QCM échoué: ${JSON.stringify(relogin.json)}`);
@@ -236,34 +257,49 @@ export async function EDinformations(env, new_token) {
     first = await edLogin(env, { gtk, cookies, isRelogin: false });
   }
 
+  const pendingToken = first.token || first.json?.token || first.json?.data?.token || "";
+
   if (first.json.code === 200) {
-    const session = { json: first.json, gtk: first.gtk, cookies: first.cookies, token: first.token || first.json.token };
+    const session = { json: first.json, gtk: first.gtk, cookies: first.cookies, token: pendingToken || first.token };
     await cacheSession(env, session);
     return { ...session, account: first.json.data };
   }
   if (first.json.code !== 250) {
     throw new Error(first.json.message || `Login failed with code ${first.json.code}`);
   }
-  if (!first.token) {
+  if (!pendingToken) {
     throw new Error(`Token absent sur le login 250: ${JSON.stringify(first.json)}`);
   }
+  // data.totp=true → le 2FA est une application d'authentification (code à 6
+  // chiffres), pas le questionnaire à choix — doubleauth.awp répondrait 520.
+  if (first.json?.data?.totp === true) {
+    throw new Error("ÉcoleDirecte exige une vérification par application (TOTP) — désactive-la dans les réglages ED ou reconnecte-toi sur ecoledirecte.com");
+  }
 
-  // QCM 2FA — forwarded to the client, answered via EDanswerQCM.
-  const challengeRes = await edFetch(env, "https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=get", {
+  // QCM 2FA — forwarded to the client, answered via EDanswerQCM. X-Token et
+  // 2FA-Token (émis par le login 250) sont exigés ; X-Token tourne à chaque
+  // réponse et est recapturé pour la suite.
+  const qcmHeaders: Record<string, string> = {
+    "Content-Type": "application/x-www-form-urlencoded",
+    "Accept": "application/json, text/plain, */*",
+    "User-Agent": userAgent,
+    "Referer": "https://www.ecoledirecte.com/",
+    "Origin": "https://www.ecoledirecte.com",
+    "X-Token": pendingToken,
+    "Cookie": first.cookies.join("; "),
+  };
+  if (first.twoFaToken) qcmHeaders["2FA-Token"] = first.twoFaToken;
+  const challengeRes = await edFetch(env,
+    `https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=get&v=${ED_APP_VERSION}`, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/x-www-form-urlencoded",
-      "User-Agent": userAgent,
-      "Accept": "application/json, text/plain, */*",
-      "Referer": "https://www.ecoledirecte.com/",
-      "Origin": "https://www.ecoledirecte.com",
-      "X-Token": first.token,
-      "Cookie": first.cookies.join("; ")
-    },
+    headers: qcmHeaders,
     body: new URLSearchParams({
       data: JSON.stringify({})
     }).toString()
   });
+  // Rotation : le token renvoyé par cette réponse remplace celui du login.
+  const rotatedToken = challengeRes.headers.get("x-token") || challengeRes.headers.get("X-Token") || "";
+  const rotatedTwoFa = challengeRes.headers.get("2fa-token") || challengeRes.headers.get("2FA-Token") || "";
   const challengeText = await challengeRes.text();
   let challenge = null;
   try {
@@ -291,9 +327,15 @@ export async function EDinformations(env, new_token) {
   // worker. Falls back to the manual client-side QCM when the question
   // isn't handled or the secrets are missing.
   const autoAnswer = tryAutoAnswerQCM(question, propositions, env);
+  const effectivePending = {
+    token: rotatedToken || pendingToken,
+    twoFaToken: rotatedTwoFa || first.twoFaToken || "",
+    cookies: first.cookies,
+    login: (env as any).__credLogin || null,
+  };
   if (autoAnswer) {
     try {
-      const session = await completeQCMLogin(env, { token: first.token, cookies: first.cookies }, autoAnswer);
+      const session = await completeQCMLogin(env, effectivePending, autoAnswer);
       await setCacheValue("edQcmPending", null);
       return session;
     } catch (e) {
@@ -305,10 +347,8 @@ export async function EDinformations(env, new_token) {
   // login attempt carried client-supplied credentials (session/login), they
   // ride along so the post-QCM relogin uses the same account.
   await setCacheValue("edQcmPending", {
-    token: first.token,
-    cookies: first.cookies,
+    ...effectivePending,
     propositions,
-    login: (env as any).__credLogin || null,
   });
 
   return {
