@@ -2,6 +2,7 @@ import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 import { EDsync } from "./sync.js";
+import { lookupQcmAnswer, recordQcmAnswer } from "./qcm_store.js";
 
 const ED_USER_AGENT = "Lumaris-Dashboard/1.0";
 
@@ -241,121 +242,148 @@ export async function EDinformations(env, new_token) {
     throw new Error("Identifiants ÉcoleDirecte manquants (ED_USERNAME / ED_PASSWORD)");
   }
 
-  // Classic flow: a pending 250 login stashed by EDimportGtk first (client GTK),
-  // otherwise a fresh gtk=1 + login.awp — same as the original worker.
-  let first = null;
+  // Jusqu'à 3 connexions complètes par appel : quand le QCM 2FA n'est pas
+  // reconnu (ni par les secrets ni par la mémoire persistante ed_qcm_answers),
+  // on repart du début — GTK frais + login.awp — pour tirer un autre
+  // questionnaire, ED piochant la question au hasard à chaque session.
+  // Au-delà, le dernier QCM est relayé au client comme avant.
+  const MAX_QCM_ATTEMPTS = 3;
+  let pendingConsumed = false;
+  let lastChallenge: any = null;
 
-  const pendingLogin = await getCacheValue("edPendingLogin");
-  if (pendingLogin?.token && pendingLogin?.json?.code === 250 &&
-      (Date.now() - Number(pendingLogin.at || 0)) < 10 * 60 * 1000) {
-    first = pendingLogin;
-    await setCacheValue("edPendingLogin", null);
-  }
+  for (let attempt = 0; attempt < MAX_QCM_ATTEMPTS; attempt++) {
+    // Classic flow: a pending 250 login stashed by EDimportGtk first (client
+    // GTK), otherwise a fresh gtk=1 + login.awp — same as the original worker.
+    let first = null;
 
-  if (!first) {
-    const { gtk, cookies } = await getGtk(env);
-    first = await edLogin(env, { gtk, cookies, isRelogin: false });
-  }
+    const pendingLogin = await getCacheValue("edPendingLogin");
+    if (!pendingConsumed && pendingLogin?.token && pendingLogin?.json?.code === 250 &&
+        (Date.now() - Number(pendingLogin.at || 0)) < 10 * 60 * 1000) {
+      first = pendingLogin;
+      pendingConsumed = true;
+      await setCacheValue("edPendingLogin", null);
+    }
 
-  const pendingToken = first.token || first.json?.token || first.json?.data?.token || "";
+    if (!first) {
+      const { gtk, cookies } = await getGtk(env);
+      first = await edLogin(env, { gtk, cookies, isRelogin: false });
+    }
 
-  if (first.json.code === 200) {
-    const session = { json: first.json, gtk: first.gtk, cookies: first.cookies, token: pendingToken || first.token };
-    await cacheSession(env, session);
-    return { ...session, account: first.json.data };
-  }
-  if (first.json.code !== 250) {
-    throw new Error(first.json.message || `Login failed with code ${first.json.code}`);
-  }
-  if (!pendingToken) {
-    throw new Error(`Token absent sur le login 250: ${JSON.stringify(first.json)}`);
-  }
-  // data.totp=true → le 2FA est une application d'authentification (code à 6
-  // chiffres), pas le questionnaire à choix — doubleauth.awp répondrait 520.
-  if (first.json?.data?.totp === true) {
-    throw new Error("ÉcoleDirecte exige une vérification par application (TOTP) — désactive-la dans les réglages ED ou reconnecte-toi sur ecoledirecte.com");
-  }
+    const pendingToken = first.token || first.json?.token || first.json?.data?.token || "";
 
-  // QCM 2FA — forwarded to the client, answered via EDanswerQCM. X-Token et
-  // 2FA-Token (émis par le login 250) sont exigés ; X-Token tourne à chaque
-  // réponse et est recapturé pour la suite.
-  const qcmHeaders: Record<string, string> = {
-    "Content-Type": "application/x-www-form-urlencoded",
-    "Accept": "application/json, text/plain, */*",
-    "User-Agent": userAgent,
-    "Referer": "https://www.ecoledirecte.com/",
-    "Origin": "https://www.ecoledirecte.com",
-    "X-Token": pendingToken,
-    "Cookie": first.cookies.join("; "),
-  };
-  if (first.twoFaToken) qcmHeaders["2FA-Token"] = first.twoFaToken;
-  const challengeRes = await edFetch(env,
-    `https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=get&v=${ED_APP_VERSION}`, {
-    method: "POST",
-    headers: qcmHeaders,
-    body: new URLSearchParams({
-      data: JSON.stringify({})
-    }).toString()
-  });
-  // Rotation : le token renvoyé par cette réponse remplace celui du login.
-  const rotatedToken = challengeRes.headers.get("x-token") || challengeRes.headers.get("X-Token") || "";
-  const rotatedTwoFa = challengeRes.headers.get("2fa-token") || challengeRes.headers.get("2FA-Token") || "";
-  const challengeText = await challengeRes.text();
-  let challenge = null;
-  try {
-    challenge = JSON.parse(challengeText);
-  } catch {
-    throw new Error(`Réponse QCM invalide: ${challengeText.slice(0, 200)}`);
-  }
-  if (challenge.code === 520) {
-    throw new Error(`Token invalide pendant l'accès au QCM: ${challengeText.slice(0, 200)}`);
-  }
-  if (challenge.code !== 200 || !challenge.data) {
-    throw new Error(`QCM 2FA introuvable: ${challengeText.slice(0, 200)}`);
-  }
-  const question = challenge.data.question ? atob(challenge.data.question) : null;
-  const propositions = Array.isArray(challenge.data.propositions)
-    ? challenge.data.propositions.map((p) => {
-        try { return atob(p); } catch { return ""; }
-      }).filter(Boolean)
-    : [];
-  if (!question || propositions.length === 0) {
-    throw new Error(`QCM 2FA introuvable: ${challengeText.slice(0, 200)}`);
-  }
+    if (first.json.code === 200) {
+      const session = { json: first.json, gtk: first.gtk, cookies: first.cookies, token: pendingToken || first.token };
+      await cacheSession(env, session);
+      return { ...session, account: first.json.data };
+    }
+    if (first.json.code !== 250) {
+      throw new Error(first.json.message || `Login failed with code ${first.json.code}`);
+    }
+    if (!pendingToken) {
+      throw new Error(`Token absent sur le login 250: ${JSON.stringify(first.json)}`);
+    }
+    // data.totp=true → le 2FA est une application d'authentification (code à 6
+    // chiffres), pas le questionnaire à choix — doubleauth.awp répondrait 520.
+    if (first.json?.data?.totp === true) {
+      throw new Error("ÉcoleDirecte exige une vérification par application (TOTP) — désactive-la dans les réglages ED ou reconnecte-toi sur ecoledirecte.com");
+    }
 
-  // Automatic answer first — uses the account secrets configured on this
-  // worker. Falls back to the manual client-side QCM when the question
-  // isn't handled or the secrets are missing.
-  const autoAnswer = tryAutoAnswerQCM(question, propositions, env);
-  const effectivePending = {
-    token: rotatedToken || pendingToken,
-    twoFaToken: rotatedTwoFa || first.twoFaToken || "",
-    cookies: first.cookies,
-    login: (env as any).__credLogin || null,
-  };
-  if (autoAnswer) {
+    // QCM 2FA — forwarded to the client, answered via EDanswerQCM. X-Token et
+    // 2FA-Token (émis par le login 250) sont exigés ; X-Token tourne à chaque
+    // réponse et est recapturé pour la suite.
+    const qcmHeaders: Record<string, string> = {
+      "Content-Type": "application/x-www-form-urlencoded",
+      "Accept": "application/json, text/plain, */*",
+      "User-Agent": userAgent,
+      "Referer": "https://www.ecoledirecte.com/",
+      "Origin": "https://www.ecoledirecte.com",
+      "X-Token": pendingToken,
+      "Cookie": first.cookies.join("; "),
+    };
+    if (first.twoFaToken) qcmHeaders["2FA-Token"] = first.twoFaToken;
+    const challengeRes = await edFetch(env,
+      `https://api.ecoledirecte.com/v3/connexion/doubleauth.awp?verbe=get&v=${ED_APP_VERSION}`, {
+      method: "POST",
+      headers: qcmHeaders,
+      body: new URLSearchParams({
+        data: JSON.stringify({})
+      }).toString()
+    });
+    // Rotation : le token renvoyé par cette réponse remplace celui du login.
+    const rotatedToken = challengeRes.headers.get("x-token") || challengeRes.headers.get("X-Token") || "";
+    const rotatedTwoFa = challengeRes.headers.get("2fa-token") || challengeRes.headers.get("2FA-Token") || "";
+    const challengeText = await challengeRes.text();
+    let challenge = null;
     try {
-      const session = await completeQCMLogin(env, effectivePending, autoAnswer);
-      await setCacheValue("edQcmPending", null);
-      return session;
-    } catch (e) {
-      console.log(`Auto QCM failed (${e.message}), falling back to manual QCM`);
+      challenge = JSON.parse(challengeText);
+    } catch {
+      throw new Error(`Réponse QCM invalide: ${challengeText.slice(0, 200)}`);
+    }
+    if (challenge.code === 520) {
+      throw new Error(`Token invalide pendant l'accès au QCM: ${challengeText.slice(0, 200)}`);
+    }
+    if (challenge.code !== 200 || !challenge.data) {
+      throw new Error(`QCM 2FA introuvable: ${challengeText.slice(0, 200)}`);
+    }
+    const question = challenge.data.question ? atob(challenge.data.question) : null;
+    const propositions = Array.isArray(challenge.data.propositions)
+      ? challenge.data.propositions.map((p) => {
+          try { return atob(p); } catch { return ""; }
+        }).filter(Boolean)
+      : [];
+    if (!question || propositions.length === 0) {
+      throw new Error(`QCM 2FA introuvable: ${challengeText.slice(0, 200)}`);
+    }
+
+    // Automatic answer first — secrets configurés sur le worker, puis la
+    // mémoire persistante ed_qcm_answers (questions déjà résolues par
+    // n'importe quel client). Fallback sur le QCM manuel quand inconnue.
+    const autoAnswer = tryAutoAnswerQCM(question, propositions, env)
+      ?? (await lookupQcmAnswer(env, question, propositions));
+    const effectivePending = {
+      token: rotatedToken || pendingToken,
+      twoFaToken: rotatedTwoFa || first.twoFaToken || "",
+      cookies: first.cookies,
+      login: (env as any).__credLogin || null,
+      question,
+    };
+    if (autoAnswer) {
+      try {
+        const session = await completeQCMLogin(env, effectivePending, autoAnswer);
+        await setCacheValue("edQcmPending", null);
+        await recordQcmAnswer(env, question, autoAnswer);
+        return session;
+      } catch (e) {
+        console.log(`Auto QCM failed (${e.message}), falling back to manual QCM`);
+        // La réponse mémorisée a été rejetée par ED : on mémorise quand même
+        // ce QCM comme dernier recours et on relaie au client.
+        lastChallenge = { ...effectivePending, propositions };
+        break;
+      }
+    }
+
+    lastChallenge = { ...effectivePending, propositions };
+    // QCM inconnu → on retente une connexion complète pour tirer une autre
+    // question (le pending login n'est consommé qu'à la première tentative).
+    if (attempt + 1 < MAX_QCM_ATTEMPTS) {
+      await new Promise((r) => setTimeout(r, 700));
     }
   }
 
-  // Stash the pending session so EDanswerQCM can complete the login. When the
-  // login attempt carried client-supplied credentials (session/login), they
-  // ride along so the post-QCM relogin uses the same account.
-  await setCacheValue("edQcmPending", {
-    ...effectivePending,
-    propositions,
-  });
+  if (lastChallenge) {
+    // Stash the pending session so EDanswerQCM can complete the login. When
+    // the login attempt carried client-supplied credentials, they ride
+    // along inside effectivePending.login so the post-QCM relogin uses the
+    // same account.
+    await setCacheValue("edQcmPending", lastChallenge);
 
-  return {
-    qcm_required: true,
-    question,
-    propositions,
-  };
+    return {
+      qcm_required: true,
+      question: lastChallenge.question,
+      propositions: lastChallenge.propositions,
+    };
+  }
+  throw new Error("Login failed — aucune tentative n'a abouti");
 }
 
 // Completes a pending 2FA login: posts the user's chosen proposition back to
@@ -374,6 +402,9 @@ export async function EDanswerQCM(env, choiceIndex, ctx = null) {
   try {
     const session = await completeQCMLogin(env, pending, selected, ctx);
     await setCacheValue("edQcmPending", null);
+    // Réponse validée par ED → mémorisée : les prochaines sessions froides
+    // auto-répondront sans solliciter le client.
+    await recordQcmAnswer(env, pending.question, selected);
     return session;
   } catch (e) {
     await setCacheValue("edQcmPending", null);
