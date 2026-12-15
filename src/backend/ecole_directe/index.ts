@@ -14,7 +14,10 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
   // EDsync so a burst of session calls only syncs once.
   const withSync = async (promise) => {
     const result = await promise;
-    if (ctx?.waitUntil && result && typeof result === "object" && !result.error && !result.qcm_required) {
+    // payloads_sync : EDimportFull a déjà poussé les payloads bruts du
+    // client dans les miroirs D1 — un EDsync live retenterait les mêmes
+    // endpoints depuis l'egress bloqué pour rien.
+    if (ctx?.waitUntil && result && typeof result === "object" && !result.error && !result.qcm_required && !result.payloads_sync) {
       ctx.waitUntil(
         EDsync(env).catch((e) => console.error("ED post-session sync failed:", e?.message || e))
       );

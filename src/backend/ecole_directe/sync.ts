@@ -20,9 +20,9 @@
 //   homeworks.signature       — homework content hash
 
 import { EDinformations } from "./informations.js";
-import { EDgrades } from "./grades.js";
-import { EDhomeworks } from "./homeworks.js";
-import { EDtimetable } from "./timetable.js";
+import { EDgrades, formatEDGrades } from "./grades.js";
+import { EDhomeworks, enrichHomeworkPayload } from "./homeworks.js";
+import { EDtimetable, timetableGridFromPayload } from "./timetable.js";
 
 const PERIODS = ["trimestre1", "trimestre2", "trimestre3", "examen_blanc", "annee"];
 const PERIOD_LABELS: Record<string, string> = {
@@ -704,47 +704,38 @@ async function syncTimetable(db, tt): Promise<{ stored: boolean; newlyCancelled:
 
 // ---------- main entry ----------
 
-export async function EDsync(env, opts: { force?: boolean } = {}) {
-  const now = Date.now();
-  if (!opts.force && lastRunAt && now - lastRunAt < MIN_INTERVAL_MS) {
-    return { skipped: "throttled" };
-  }
-  lastRunAt = now;
+interface SyncFeeds {
+  grades?: any;
+  homeworks?: any;
+  timetable?: any;
+}
 
-  const db = env.SCHOOL_DATA;
-  if (!db) return { skipped: "SCHOOL_DATA binding missing" };
+interface SyncState {
+  freshGrades: any[];
+  gradesSeeding: boolean;
+  hwChanged: any[];
+  hwSynced: boolean;
+  newlyCancelled: { label: string; day: string }[];
+}
 
-  // 1. Warm session — refreshes edToken/edGtk/edTokenTime in the cache.
-  const informations: any = await EDinformations(env, false).catch((e) => ({ error: e?.message }));
-  if (!informations || informations.error || informations.qcm_required) {
-    lastRunAt = 0; // don't throttle retries after a cold session
-    return {
-      skipped: informations?.qcm_required ? "qcm_required" : (informations?.error || "no session"),
-    };
-  }
-
-  const result: any = { warmed: true };
-
-  // 2. Fetch the three feeds in parallel (each is a warm-cache ED call).
-  const [gradesRes, hwRes, ttRes] = await Promise.allSettled([
-    EDgrades(env, informations, true),
-    EDhomeworks(env, informations, true),
-    EDtimetable(env, informations, true),
-  ]);
-
-  const grades: any = gradesRes.status === "fulfilled" ? gradesRes.value : { error: gradesRes.reason?.message };
-  const homeworks: any = hwRes.status === "fulfilled" ? hwRes.value : { error: hwRes.reason?.message };
-  const timetable: any = ttRes.status === "fulfilled" ? ttRes.value : { error: ttRes.reason?.message };
+// Steps 3a-3c — writes the three D1 mirrors (ed_marks, homeworks,
+// ed_timetable) and returns the diff state the notification/task phases
+// need. Pure D1 work: fast enough to be awaited inside a client request.
+async function syncMirrors(env, db, feeds: SyncFeeds) {
+  const result: any = {};
+  const state: SyncState = {
+    freshGrades: [], gradesSeeding: false,
+    hwChanged: [], hwSynced: false, newlyCancelled: [],
+  };
+  const { grades, homeworks, timetable } = feeds;
 
   // 3a. Grades → ed_marks + notification payload.
-  let freshGrades: any[] = [];
-  let gradesSeeding = false;
   if (grades && typeof grades === "object" && !grades.error && (grades.trimestre1 || grades.trimestre2 || grades.trimestre3 || grades.annee || grades.examen_blanc)) {
     try {
       const g = await syncGrades(db, grades);
       result.grades = { checked: g.checked, inserted: g.inserted };
-      freshGrades = g.fresh;
-      gradesSeeding = g.seeding;
+      state.freshGrades = g.fresh;
+      state.gradesSeeding = g.seeding;
     } catch (e) {
       result.grades = { error: e?.message };
     }
@@ -752,16 +743,15 @@ export async function EDsync(env, opts: { force?: boolean } = {}) {
     result.grades = { skipped: grades?.error || "empty or invalid feed" };
   }
 
-  // 3b. Homeworks → homeworks table + Lumaris tasks for brand-new devoirs,
-  // then push modifications/deletions into the linked tasks.
-  let hwChanged: any[] = [];
+  // 3b. Homeworks → homeworks table (signature diff). Task creation and
+  // updates are deferred to syncTasksAndNotify — they call ai-client-worker
+  // and must not block a client-facing request.
   if (homeworks && typeof homeworks === "object" && !homeworks.error) {
     try {
       const hw = await syncHomeworks(db, homeworks);
       result.homeworks = { inserted: hw.inserted, modified: hw.modified, deleted: hw.deleted, restored: hw.restored, unchanged: hw.unchanged };
-      hwChanged = Array.isArray(hw.changed) ? hw.changed : [];
-      result.homeworks.tasks = await createTasksForHomeworks(env, db);
-      result.homeworks.updates = await drainHomeworkTaskUpdates(env, db);
+      state.hwChanged = Array.isArray(hw.changed) ? hw.changed : [];
+      state.hwSynced = true;
     } catch (e) {
       result.homeworks = { error: e?.message };
     }
@@ -770,12 +760,11 @@ export async function EDsync(env, opts: { force?: boolean } = {}) {
   }
 
   // 3c. Timetable → ed_timetable snapshot + cancelled-course diff.
-  let newlyCancelled: { label: string; day: string }[] = [];
   if (timetable && typeof timetable === "object" && !timetable.error && timetable.semaineA && timetable.semaineB) {
     try {
       const t = await syncTimetable(db, timetable);
       result.timetable = { stored: t.stored, cancelled: t.newlyCancelled.length };
-      newlyCancelled = t.newlyCancelled;
+      state.newlyCancelled = t.newlyCancelled;
     } catch (e) {
       result.timetable = { error: e?.message };
     }
@@ -783,7 +772,23 @@ export async function EDsync(env, opts: { force?: boolean } = {}) {
     result.timetable = { skipped: timetable?.error || "empty or invalid feed" };
   }
 
-  // 4. Notifications — new grades and/or newly cancelled courses.
+  return { result, state };
+}
+
+// Task drains + step 4 notifications — the slow part (AI enrichment calls
+// to ai-client-worker, APNs relay). Runs inline for cron/live syncs, in
+// ctx.waitUntil for client-driven imports.
+async function syncTasksAndNotify(env, db, state: SyncState) {
+  const result: any = {};
+
+  // Lumaris tasks for brand-new devoirs, then push modifications/deletions
+  // into the linked tasks.
+  if (state.hwSynced) {
+    result.tasks = await createTasksForHomeworks(env, db);
+    result.updates = await drainHomeworkTaskUpdates(env, db);
+  }
+
+  const { freshGrades, gradesSeeding, hwChanged, newlyCancelled } = state;
   const notifications: any[] = [];
   if (!gradesSeeding && freshGrades.length > 0) {
     const lines = freshGrades.slice(0, 8).map((f) => {
@@ -845,4 +850,107 @@ export async function EDsync(env, opts: { force?: boolean } = {}) {
   }
 
   return result;
+}
+
+export async function EDsync(env, opts: { force?: boolean } = {}) {
+  const now = Date.now();
+  if (!opts.force && lastRunAt && now - lastRunAt < MIN_INTERVAL_MS) {
+    return { skipped: "throttled" };
+  }
+  lastRunAt = now;
+
+  const db = env.SCHOOL_DATA;
+  if (!db) return { skipped: "SCHOOL_DATA binding missing" };
+
+  // 1. Warm session — refreshes edToken/edGtk/edTokenTime in the cache.
+  const informations: any = await EDinformations(env, false).catch((e) => ({ error: e?.message }));
+  if (!informations || informations.error || informations.qcm_required) {
+    lastRunAt = 0; // don't throttle retries after a cold session
+    return {
+      skipped: informations?.qcm_required ? "qcm_required" : (informations?.error || "no session"),
+    };
+  }
+
+  const result: any = { warmed: true };
+
+  // 2. Fetch the three feeds in parallel (each is a warm-cache ED call).
+  const [gradesRes, hwRes, ttRes] = await Promise.allSettled([
+    EDgrades(env, informations, true),
+    EDhomeworks(env, informations, true),
+    EDtimetable(env, informations, true),
+  ]);
+
+  const grades: any = gradesRes.status === "fulfilled" ? gradesRes.value : { error: gradesRes.reason?.message };
+  const homeworks: any = hwRes.status === "fulfilled" ? hwRes.value : { error: hwRes.reason?.message };
+  const timetable: any = ttRes.status === "fulfilled" ? ttRes.value : { error: ttRes.reason?.message };
+
+  const { result: mirrorResult, state } = await syncMirrors(env, db, { grades, homeworks, timetable });
+  Object.assign(result, mirrorResult);
+
+  const fin = await syncTasksAndNotify(env, db, state);
+  if (state.hwSynced && result.homeworks) {
+    result.homeworks.tasks = fin.tasks;
+    result.homeworks.updates = fin.updates;
+  }
+  result.notify = fin.notify;
+
+  return result;
+}
+
+// EDsyncImported — sync from RAW ÉcoleDirecte payloads the client fetched
+// itself (iOS URLSession / browser console script). ED blocks worker
+// egress, so re-fetching from here always 403s: the payloads the device
+// already retrieved are converted into the same feed shapes the live
+// pipeline produces, then pushed through the exact same D1 mirrors.
+//
+// payloads: {
+//   timetable: raw emploidutemps.awp JSON ({code, data:[…]})
+//   homeworks: raw cahierdetexte.awp JSON ({code, data:{date:[…]}})
+//   grades:    { notes: raw notes.awp JSON, timeline?: raw timeline JSON }
+// }
+//
+// waitUntil: when provided (ctx.waitUntil), the D1 mirror writes are still
+// awaited (fast) but task creation + notifications run in the background —
+// the AI enrich calls must not push the client-facing request past its
+// HTTP timeout.
+export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>) => void) | null = null) {
+  const db = env.SCHOOL_DATA;
+  if (!db) return { skipped: "SCHOOL_DATA binding missing" };
+  if (!payloads || typeof payloads !== "object") return { skipped: "no payloads" };
+
+  const feeds: SyncFeeds = { grades: null, homeworks: null, timetable: null };
+  const result: any = { source: "client_payloads" };
+
+  const notesJson = payloads?.grades?.notes ?? (payloads?.grades?.data?.notes ? payloads.grades : null);
+  if (notesJson?.data?.notes) {
+    try {
+      feeds.grades = formatEDGrades(notesJson);
+    } catch (e: any) {
+      feeds.grades = { error: e?.message };
+      result.grades = { error: e?.message };
+    }
+  }
+  const hwPayload = payloads?.homeworks;
+  if (hwPayload?.data) feeds.homeworks = enrichHomeworkPayload(hwPayload);
+  feeds.timetable = timetableGridFromPayload(payloads?.timetable);
+
+  const { result: mirrorResult, state } = await syncMirrors(env, db, feeds);
+  Object.assign(result, mirrorResult);
+
+  const finish = async () => {
+    const fin = await syncTasksAndNotify(env, db, state);
+    if (state.hwSynced && result.homeworks) {
+      result.homeworks.tasks = fin.tasks;
+      result.homeworks.updates = fin.updates;
+    }
+    result.notify = fin.notify;
+    return result;
+  };
+
+  if (waitUntil) {
+    waitUntil(finish().catch((e) => console.error("EDsyncImported finish failed:", e?.message || e)));
+    result.deferred = true;
+    return result;
+  }
+  return await finish();
 }

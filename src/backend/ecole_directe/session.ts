@@ -5,6 +5,7 @@ import { EDtimetable } from "./timetable.js";
 import { EDhomeworks } from "./homeworks.js";
 import { EDgrades, EDaverages } from "./grades.js";
 import { EDsubjects } from "./subjects.js";
+import { EDsyncImported } from "./sync.js";
 
 // Session warmth status for clients: lets the app know whether the worker
 // holds a usable ED session or whether it must provide one natively
@@ -246,10 +247,31 @@ export async function EDimportFull(env, body, ctx) {
     errors.info = info.error;
   }
 
+  // Les payloads bruts envoyés par le client (iOS / script console — ED
+  // bloque l'egress worker) alimentent directement les miroirs D1 : notes,
+  // devoirs et planning sont persistés sans aucun nouvel appel ED. Les
+  // écritures D1 sont attendues (rapides) ; création de tâches IA et
+  // notifications partent en arrière-plan via ctx.waitUntil pour ne pas
+  // dépasser le timeout HTTP du client.
+  let syncResult: any;
+  let payloadsSync = false;
+  if (body?.payloads && typeof body.payloads === "object" && Object.keys(body.payloads).length) {
+    payloadsSync = true;
+    try {
+      syncResult = await EDsyncImported(env, body.payloads,
+        ctx?.waitUntil ? (p) => ctx.waitUntil(p) : null);
+    } catch (e) {
+      syncResult = { error: e?.message };
+      errors.sync = e?.message;
+    }
+  }
+
   return {
     ...imported,
     full: true,
     data,
+    sync: syncResult,
+    payloads_sync: payloadsSync || undefined,
     errors: Object.keys(errors).length ? errors : undefined,
     note: "Session stockée — si des endpoints répondent en erreur, ED bloque aussi les données depuis nos serveurs ; les payloads bruts restent dans la trace D1.",
   };
