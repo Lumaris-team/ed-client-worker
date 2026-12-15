@@ -8,7 +8,7 @@ async function setValue (functionKey, functionValue, ttl = 84600) {
   });
   return await caches.default.put(req, res);
 }
-export async function setCacheValue(key, value) {
+export async function setCacheValue(key, value, ttl?: number) {
   if (key === "cache_keys") {
     return "Error, this key is forbidden"
   }
@@ -22,5 +22,5 @@ export async function setCacheValue(key, value) {
     await setValue("cache_keys", cache_keys);
   }
   // Set the value
-  return await setValue(key, value);
+  return await setValue(key, value, ttl);
 }
