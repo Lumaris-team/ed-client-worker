@@ -2,7 +2,6 @@ import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 import { EDsync } from "./sync.js";
-import { lookupQcmAnswer, recordQcmAnswer } from "./qcm_store.js";
 
 const ED_USER_AGENT = "Lumaris-Dashboard/1.0";
 
@@ -243,10 +242,11 @@ export async function EDinformations(env, new_token) {
   }
 
   // Jusqu'à 3 connexions complètes par appel : quand le QCM 2FA n'est pas
-  // reconnu (ni par les secrets ni par la mémoire persistante ed_qcm_answers),
-  // on repart du début — GTK frais + login.awp — pour tirer un autre
-  // questionnaire, ED piochant la question au hasard à chaque session.
-  // Au-delà, le dernier QCM est relayé au client comme avant.
+  // reconnu par les secrets du worker, on repart du début — GTK frais +
+  // login.awp — pour tirer un autre questionnaire, ED piochant la question
+  // au hasard à chaque session. La mémoire des réponses vit côté client
+  // (Keychain iOS / localStorage web). Au-delà, le dernier QCM est relayé
+  // au client comme avant.
   const MAX_QCM_ATTEMPTS = 3;
   let pendingConsumed = false;
   let lastChallenge: any = null;
@@ -335,11 +335,11 @@ export async function EDinformations(env, new_token) {
       throw new Error(`QCM 2FA introuvable: ${challengeText.slice(0, 200)}`);
     }
 
-    // Automatic answer first — secrets configurés sur le worker, puis la
-    // mémoire persistante ed_qcm_answers (questions déjà résolues par
-    // n'importe quel client). Fallback sur le QCM manuel quand inconnue.
-    const autoAnswer = tryAutoAnswerQCM(question, propositions, env)
-      ?? (await lookupQcmAnswer(env, question, propositions));
+    // Automatic answer first — secrets configurés sur le worker. Les
+    // réponses mémorisées vivent côté client (Keychain iOS / localStorage
+    // web) : elles ne sont plus partagées via D1. Fallback sur le QCM
+    // manuel quand la question est inconnue.
+    const autoAnswer = tryAutoAnswerQCM(question, propositions, env);
     const effectivePending = {
       token: rotatedToken || pendingToken,
       twoFaToken: rotatedTwoFa || first.twoFaToken || "",
@@ -351,7 +351,6 @@ export async function EDinformations(env, new_token) {
       try {
         const session = await completeQCMLogin(env, effectivePending, autoAnswer);
         await setCacheValue("edQcmPending", null);
-        await recordQcmAnswer(env, question, autoAnswer);
         return session;
       } catch (e) {
         console.log(`Auto QCM failed (${e.message}), falling back to manual QCM`);
@@ -402,9 +401,6 @@ export async function EDanswerQCM(env, choiceIndex, ctx = null) {
   try {
     const session = await completeQCMLogin(env, pending, selected, ctx);
     await setCacheValue("edQcmPending", null);
-    // Réponse validée par ED → mémorisée : les prochaines sessions froides
-    // auto-répondront sans solliciter le client.
-    await recordQcmAnswer(env, pending.question, selected);
     return session;
   } catch (e) {
     await setCacheValue("edQcmPending", null);

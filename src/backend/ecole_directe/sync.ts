@@ -38,6 +38,24 @@ const PERIOD_LABELS: Record<string, string> = {
 const MIN_INTERVAL_MS = 5 * 60 * 1000;
 let lastRunAt = 0;
 
+// Les noms de professeurs ne sont JAMAIS persistés en D1 (vie privée des
+// tiers) — seuls les champs identifiant l'enseignant sont retirés avant
+// stockage. Les signatures/hash restent calculées sur l'objet brut :
+// changer le contenu haché provoquerait une fausse vague de « modifié ».
+const TEACHER_KEY = /^(enseignant|professeur|teacher|formateur|personnel|auteur|author|created_by|id_auteur|id_author)$/i;
+function stripTeacherNames(value: any): any {
+  if (Array.isArray(value)) return value.map(stripTeacherNames);
+  if (value && typeof value === "object") {
+    const out: any = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (TEACHER_KEY.test(k)) continue;
+      out[k] = stripTeacherNames(v);
+    }
+    return out;
+  }
+  return value;
+}
+
 // ---------- D1 table ensure ----------
 
 let marksReady = false;
@@ -226,7 +244,7 @@ function courseKey(entry: any): string {
   const pick = (v: any) => norm(typeof v === "object" && v !== null ? (v.libelle ?? v.nom ?? v.id) : v);
   return [
     pick(entry?.debut), pick(entry?.fin),
-    pick(entry?.salle), pick(entry?.enseignant),
+    pick(entry?.salle),
     courseLabel(entry),
   ].join("|");
 }
@@ -327,6 +345,10 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
     const signature = await sha256Hex(stableStringify(devoir ?? {}));
     const contentSig = await sha256Hex(stableStringify(stripDoneFlags(devoir ?? {})));
     const fields = extractHomeworkFields(devoir);
+    // Le JSON brut persisté est assaini (pas de nom de professeur en D1) ;
+    // les signatures restent calculées sur l'objet complet pour ne pas
+    // invalider le diff existant.
+    const rawJson = stableStringify(stripTeacherNames(devoir ?? {}));
     const row = existing.get(id);
 
     if (!row) {
@@ -336,7 +358,7 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
             first_seen, last_seen, last_changed, raw, task_change_sig)
          VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`
       ).bind(id, date ?? null, signature, contentSig, fields.title, fields.subject,
-             fields.done, now, now, now, stableStringify(devoir), contentSig));
+             fields.done, now, now, now, rawJson, contentSig));
       stats.inserted++;
       fresh.push({ id, date: date ?? null, fields, devoir });
       continue;
@@ -354,6 +376,11 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
       // task_change_sig is reset only on a REAL content change (or a
       // restore) → the drain below pushes exactly those to the linked task.
       const resetTaskSig = contentChanged || wasDeleted ? "" : (row.task_change_sig ?? null);
+      // prev_raw repart l'ancien raw — assaini aussi (il peut dater d'avant
+      // le filtre professeurs).
+      const prevRawJson = row.raw
+        ? stableStringify(stripTeacherNames(safeJsonParse(row.raw) ?? {}))
+        : (row.prev_raw ?? null);
       statements.push(db.prepare(
         `UPDATE homeworks SET
            date = ?, signature = ?, content_signature = ?, prev_raw = ?,
@@ -361,10 +388,9 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
            is_new = 1, deleted = 0, last_seen = ?, last_changed = ?, raw = ?,
            task_change_sig = ?
          WHERE id_devoir = ?`
-      ).bind(date ?? null, signature, contentSig,
-             (contentChanged || wasDeleted) ? row.raw : (row.prev_raw ?? null),
+      ).bind(date ?? null, signature, contentSig, prevRawJson,
              fields.title, fields.subject,
-             fields.done, now, now, stableStringify(devoir), resetTaskSig, id));
+             fields.done, now, now, rawJson, resetTaskSig, id));
       if (wasDeleted) stats.restored++; else stats.modified++;
       if (contentChanged || wasDeleted) {
         changed.push({ id, kind: wasDeleted ? "restored" : "modified", date: date ?? null, fields });
@@ -653,18 +679,22 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
 async function syncTimetable(db, tt): Promise<{ stored: boolean; newlyCancelled: { label: string; day: string }[] }> {
   await ensureTimetableTable(db);
 
+  // Pas de nom de professeur en D1 : la grille est assainie avant stockage.
+  // Le diff tourne sur les versions assainies (ancienne ligne D1 possiblement
+  // brute incluse) pour que les clés restent cohérentes des deux côtés.
+  const clean = stripTeacherNames(tt);
   const prev = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
   let prevCancelled = new Map<string, any>();
   if (prev?.payload) {
-    try { prevCancelled = cancelledCourses(JSON.parse(prev.payload)); } catch { /* corrupt row */ }
+    try { prevCancelled = cancelledCourses(stripTeacherNames(JSON.parse(prev.payload))); } catch { /* corrupt row */ }
   }
 
   await db.prepare(
     "INSERT INTO ed_timetable (id, payload, created_at) VALUES (1, ?, ?) " +
     "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at"
-  ).bind(JSON.stringify({ semaineA: tt.semaineA, semaineB: tt.semaineB }), new Date().toISOString()).run();
+  ).bind(JSON.stringify({ semaineA: clean.semaineA, semaineB: clean.semaineB }), new Date().toISOString()).run();
 
-  const nowCancelled = cancelledCourses(tt);
+  const nowCancelled = cancelledCourses(clean);
   const newlyCancelled: { label: string; day: string }[] = [];
   for (const [key, info] of nowCancelled) {
     if (!prevCancelled.has(key)) newlyCancelled.push({ label: info.label, day: info.day });
