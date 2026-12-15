@@ -230,8 +230,28 @@ export async function EDtimetable(env, informations, filter) {
     semaineB: {}
   };
 
+  // Si la sonde a échoué sur les 3 URLs (session morte, ED 403 l'egress
+  // worker…), les 12 appels journaliers échoueraient à l'identique et
+  // exploseraient le quota de sous-requêtes : on rend la grille vide.
+  const probeValid =
+    timetable.status >= 200 &&
+    timetable.status < 300 &&
+    timetableCode !== 520 &&
+    timetableCode !== 525 &&
+    timetableCode !== 403;
+  if (!probeValid) {
+    return edt;
+  }
+
   const lundiSemaineA = startOfWeek(new Date());
   const lundiSemaineB = addDays(lundiSemaineA, 7);
+
+  // Sous-requêtes Workers (gratuit) : 50/appel, partagées avec EDsync qui
+  // lance grades+homeworks+timetable en parallèle. L'ancienne boucle tentait
+  // 3 URLs × 2 bodies par jour → ~72 fetchs → « too many subrequests ».
+  // On utilise d'abord l'endpointHaving gagné la sonde (1 tryEndpoint =
+  // ≤2 fetchs/jour) et les autres URLs seulement en secours.
+  const dayUrls = [endpointUsed, ...urls.filter((u) => u !== endpointUsed)].filter(Boolean);
 
   for (const [nomSemaine, lundiBase] of [
     ["semaineA", lundiSemaineA],
@@ -258,7 +278,7 @@ export async function EDtimetable(env, informations, filter) {
 
       let jourResponse = null;
 
-      for (const url of urls) {
+      for (const url of dayUrls) {
 
         const res = await tryEndpoint(
           url,

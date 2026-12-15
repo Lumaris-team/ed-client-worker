@@ -153,7 +153,9 @@ export async function EDhomeworks(env, informations, filter) {
     // chaque appel ne déclenche que MAX_DETAIL_FETCHES requêtes neuves —
     // les dates proches d'aujourd'hui d'abord, les suivantes se remplissent
     // au fil des appels (les dates en cache ne consomment rien).
-    const MAX_DETAIL_FETCHES = 20;
+    // EDsync lance grades+homeworks+timetable en parallèle dans le même
+    // budget de 50 sous-requêtes — 12 laisse ~25 pour les deux autres.
+    const MAX_DETAIL_FETCHES = 12;
     const today = new Date();
     today.setHours(0, 0, 0, 0);
     const sortedDates = Object.keys(homeworks.json.data).sort((a, b) => {

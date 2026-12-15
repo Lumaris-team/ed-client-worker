@@ -1,7 +1,6 @@
 import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
 import { edLogin, EDinformations, triggerEdRefresh } from "./informations.js";
-import { recordQcmAnswer } from "./qcm_store.js";
 import { EDtimetable } from "./timetable.js";
 import { EDhomeworks } from "./homeworks.js";
 import { EDgrades, EDaverages } from "./grades.js";
@@ -220,14 +219,6 @@ export async function EDloginCredentials(env, body, ctx = null) {
 //   - collects every endpoint through the normal pipeline and returns them
 //     in the exact format the frontend expects.
 export async function EDimportFull(env, body, ctx) {
-  // QCM 2FA répondu dans le flux natif du client (iOS / extension) — la
-  // réponse a déjà été validée par ED lors du doubleauth, on la mémorise
-  // pour que les prochaines sessions froides l'auto-répondent.
-  const qcm = body?.qcm;
-  if (qcm?.question && qcm?.answer) {
-    await recordQcmAnswer(env, qcm.question, qcm.answer);
-  }
-
   const imported = await EDimportSession(env, body);
 
   // Collect formatted payloads through the normal pipeline. With a warm
