@@ -1,4 +1,64 @@
 import { edFetch } from "./net.js";
+
+const GRID_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
+const GRID_DAY_INDEX: Record<number, string> = {
+  0: "dimanche", 1: "lundi", 2: "mardi", 3: "mercredi",
+  4: "jeudi", 5: "vendredi", 6: "samedi",
+};
+
+// Raw emploidutemps.awp payload ({code, data:[…]} or {data:{cours:[…]}}) →
+// {semaineA:{jour:[…]}, semaineB:{…}}. Same bucketing as the web
+// cachedTimetableWeeks(): courses are sorted into the current Monday's week
+// and the following one, relative to now.
+export function timetableGridFromPayload(payload: any) {
+  const raw = payload?.data ?? payload?.json?.data;
+  const courses = Array.isArray(raw) ? raw : (Array.isArray(raw?.cours) ? raw.cours : null);
+  if (!courses?.length) return null;
+
+  const out: any = { semaineA: {}, semaineB: {} };
+  for (const w of ["semaineA", "semaineB"]) {
+    for (const d of GRID_DAYS) out[w][d] = [];
+  }
+
+  const now = new Date();
+  const dow = now.getDay() === 0 ? 7 : now.getDay(); // lundi=1 … dimanche=7
+  const monday = new Date(now);
+  monday.setDate(now.getDate() - dow + 1);
+  monday.setHours(0, 0, 0, 0);
+  const weekStart = [monday, new Date(monday.getTime() + 7 * 86400000)];
+
+  for (const c of courses) {
+    const start = c?.horaireDebut ?? c?.start;
+    if (!start) continue;
+    const d = new Date(start);
+    if (Number.isNaN(d.getTime())) continue;
+    const dayName = GRID_DAY_INDEX[d.getDay()];
+    if (!dayName) continue;
+    const weekIdx = d >= weekStart[1] ? 1 : d >= weekStart[0] ? 0 : -1;
+    if (weekIdx === -1) continue;
+    out[weekIdx === 0 ? "semaineA" : "semaineB"][dayName].push(c);
+  }
+  return out;
+}
+
+// Last timetable mirror in school_data.ed_timetable (single-row table
+// written by EDsync / main-client-worker). Served when ED is unreachable
+// from the worker egress so clients keep rendering the last-known planning
+// instead of an empty grid. Returns null when absent/unusable.
+async function timetableSnapshotFromD1(env) {
+  const db = env.SCHOOL_DATA;
+  if (!db) return null;
+  try {
+    const row = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
+    if (!row?.payload) return null;
+    const parsed = JSON.parse(row.payload);
+    if (parsed?.semaineA && parsed?.semaineB) return parsed;
+    return timetableGridFromPayload({ data: parsed?.raw ?? parsed });
+  } catch {
+    return null;
+  }
+}
+
 export async function EDtimetable(env, informations, filter) {
   const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0";
   const ED_VERSION = "4.101.4";
@@ -240,7 +300,10 @@ export async function EDtimetable(env, informations, filter) {
     timetableCode !== 525 &&
     timetableCode !== 403;
   if (!probeValid) {
-    return edt;
+    // ED injoignable depuis l'egress worker : servir le dernier snapshot D1
+    // plutôt qu'une grille vide — les clients affichent le planning connu.
+    const snapshot = await timetableSnapshotFromD1(env);
+    return snapshot ?? edt;
   }
 
   const lundiSemaineA = startOfWeek(new Date());
@@ -304,6 +367,16 @@ export async function EDtimetable(env, informations, filter) {
 
       edt[nomSemaine][jours[i]] = jourResponse ?? [];
     }
+  }
+
+  // Sonde OK mais toutes les jours en échec (ED intermittent) : même
+  // fallback D1 qu'en cas de sonde invalide — une grille vide serait un
+  // faux « journée libre » pour les clients.
+  const totalCourses = ["semaineA", "semaineB"].reduce((n, w) =>
+    n + Object.values<any>(edt[w] || {}).reduce((m, l) => m + (Array.isArray(l) ? l.length : 0), 0), 0);
+  if (totalCourses === 0) {
+    const snapshot = await timetableSnapshotFromD1(env);
+    if (snapshot) return snapshot;
   }
 
   return edt;

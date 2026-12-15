@@ -2,6 +2,93 @@ import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 
+// Pure formatter: raw notes.awp JSON ({code, data:{notes, periodes}}) →
+// {trimestre1:{matiere:[…]}, …, trimestre}. Shared by EDgrades (live fetch)
+// and EDsyncImported (client-provided payloads) so both produce the exact
+// same shape for the D1 mirrors.
+export function formatEDGrades(notesJson) {
+  const filtered_note: any = {
+    trimestre1: {},
+    trimestre2: {},
+    trimestre3: {},
+    examen_blanc: {},
+    annee: {}
+  };
+  const periodeMap = {
+    A001: "trimestre1",
+    A002: "trimestre2",
+    A003: "trimestre3",
+    A002X001: "examen_blanc",
+    A999Z: "annee"
+  };
+  const allNotes = notesJson?.data?.notes ?? [];
+  const allPeriodes = notesJson?.data?.periodes ?? [];
+  for (const note of allNotes) {
+    const trimestre = periodeMap[note.codePeriode];
+    if (!trimestre) continue;
+    const matiere = note.libelleMatiere;
+    if (!filtered_note[trimestre][matiere]) {
+      filtered_note[trimestre][matiere] = [];
+    }
+    filtered_note[trimestre][matiere].push({
+      note: note.valeur,
+      noteSur: note.noteSur,
+      coefficient: note.coef,
+      significatif: note.nonSignificatif,
+      max: note.maxClasse,
+      min: note.minClasse,
+      moyenne: note.moyenneClasse,
+      titre: note.devoir,
+      date: note.date,
+      dateSaisie: note.dateSaisie
+    });
+  }
+  for (const note of allNotes) {
+    if (note.codePeriode !== "A002X001") continue;
+    const dateNote = new Date(note.date);
+    let targetTrimestre = null;
+    for (const periode of allPeriodes) {
+      if (periode.examenBlanc) continue;
+      const debut = new Date(periode.dateDebut);
+      const fin = new Date(periode.dateFin);
+      if (dateNote >= debut && dateNote <= fin) {
+        targetTrimestre = periodeMap[periode.codePeriode];
+        break;
+      }
+    }
+
+    if (!targetTrimestre) continue;
+    const matiere = note.libelleMatiere;
+    if (!filtered_note[targetTrimestre][matiere]) {
+      filtered_note[targetTrimestre][matiere] = [];
+    }
+    filtered_note[targetTrimestre][matiere].push({
+      note: note.valeur,
+      noteSur: note.noteSur,
+      coefficient: note.coef,
+      significatif: note.nonSignificatif,
+      max: note.maxClasse,
+      min: note.minClasse,
+      moyenne: note.moyenneClasse,
+      titre: note.devoir,
+      date: note.date,
+      dateSaisie: note.dateSaisie,
+    });
+  }
+  for (const periode of allPeriodes) {
+    if (periode.examenBlanc) continue;
+    const debut = new Date(periode.dateDebut);
+    const fin = new Date(periode.dateFin);
+    const now = new Date();
+    const dateActuel = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+    if (dateActuel >= debut && dateActuel <= fin) {
+      filtered_note.trimetre = periode;
+      break;
+    }
+  }
+  return filtered_note;
+}
+
 export async function EDgrades(env, informations, filter) {
   const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0";
   const ED_VERSION = "4.101.4";
@@ -161,84 +248,10 @@ export async function EDgrades(env, informations, filter) {
     };
   }
   // Filter and organize the response
-  const filtered_note: any = {
-    trimestre1: {},
-    trimestre2: {},
-    trimestre3: {},
-    examen_blanc: {},
-    annee: {}
-  };
-  const periodeMap = {
-    A001: "trimestre1",
-    A002: "trimestre2",
-    A003: "trimestre3",
-    A002X001: "examen_blanc",
-    A999Z: "annee"
-  };
-  for (const note of notes.json.data.notes) {
-    const trimestre = periodeMap[note.codePeriode];
-    if (!trimestre) continue;
-    const matiere = note.libelleMatiere;
-    if (!filtered_note[trimestre][matiere]) {
-      filtered_note[trimestre][matiere] = [];
-    }
-    filtered_note[trimestre][matiere].push({
-      note: note.valeur,
-      noteSur: note.noteSur,
-      coefficient: note.coef,
-      significatif: note.nonSignificatif,
-      max: note.maxClasse,
-      min: note.minClasse,
-      moyenne: note.moyenneClasse,
-      titre: note.devoir,
-      date: note.date,
-      dateSaisie: note.dateSaisie
-    });
+  if (!notes.json?.data?.notes) {
+    throw new Error(`Réponse notes invalide: ${notes.raw?.slice(0, 200) ?? "vide"}`);
   }
-  for (const note of notes.json.data.notes) {
-    if (note.codePeriode !== "A002X001") continue;
-    const dateNote = new Date(note.date);
-    let targetTrimestre = null;
-    for (const periode of notes.json.data.periodes) {
-      if (periode.examenBlanc) continue;
-      const debut = new Date(periode.dateDebut);
-      const fin = new Date(periode.dateFin);
-      if (dateNote >= debut && dateNote <= fin) {
-        targetTrimestre = periodeMap[periode.codePeriode];
-        break;
-      }
-    }
-
-    if (!targetTrimestre) continue;
-    const matiere = note.libelleMatiere;
-    if (!filtered_note[targetTrimestre][matiere]) {
-      filtered_note[targetTrimestre][matiere] = [];
-    }
-    filtered_note[targetTrimestre][matiere].push({
-      note: note.valeur,
-      noteSur: note.noteSur,
-      coefficient: note.coef,
-      significatif: note.nonSignificatif,
-      max: note.maxClasse,
-      min: note.minClasse,
-      moyenne: note.moyenneClasse,
-      titre: note.devoir,
-      date: note.date,
-      dateSaisie: note.dateSaisie,
-    });
-  }
-  for (const periode of notes.json.data.periodes) {
-    if (periode.examenBlanc) continue;
-    const debut = new Date(periode.dateDebut);
-    const fin = new Date(periode.dateFin);
-    const now = new Date();
-    const dateActuel = new Date(now.getFullYear(), now.getMonth(), now.getDate());
-    if (dateActuel >= debut && dateActuel <= fin) {
-      filtered_note.trimetre = periode;
-      break;
-    }
-  }
-  return filtered_note
+  return formatEDGrades(notes.json)
 }
 
 export async function EDaverages(filtered_note) {
