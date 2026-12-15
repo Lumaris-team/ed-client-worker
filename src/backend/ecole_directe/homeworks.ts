@@ -1,4 +1,6 @@
 import { edFetch } from "./net.js";
+import { getCacheValue } from "../cache/get.js";
+import { setCacheValue } from "../cache/set.js";
 export async function EDhomeworks(env, informations, filter) {
   const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0";
   const ED_VERSION = "4.101.4";
@@ -144,29 +146,64 @@ export async function EDhomeworks(env, informations, filter) {
     homeworks.status < 300 &&
     homeworks.json?.data
   ) {
-    for (const date of Object.keys(homeworks.json.data)) {
-      const detailUrl =
-        `https://api.ecoledirecte.com/v3/Eleves/${eleveId}/cahierdetexte/${date}.awp?verbe=get`;
-      const detailResponse = await readResponse(
-        await postED(
-          detailUrl,
-          token,
-          cookieHeader,
-          `data=${JSON.stringify({})}`
-        )
-      );
-      const matieres = detailResponse.json?.data?.matieres ?? [];
-      for (const matiere of matieres) {
-        const idDevoir = matiere?.aFaire?.idDevoir ?? matiere?.id;
-        if (idDevoir) {
-          const contenuBrut =
-            matiere?.aFaire?.contenu ??
-            matiere?.aFaire?.contenuDeSeance?.contenu ??
-            null;
-          homeworkDetails[idDevoir] = contenuBrut
-            ? atob(contenuBrut)
-            : null;
-        }
+    // Détails par date : 1 sous-requête ED chacun. Sans garde-fou, une année
+    // scolaire complète dépassait la limite Workers (50 subrequests
+    // externes / invocation → Error 500 « too many subrequests »). Les
+    // maps {idDevoir: contenu} sont donc cachées 3 h dans la Cache API et
+    // chaque appel ne déclenche que MAX_DETAIL_FETCHES requêtes neuves —
+    // les dates proches d'aujourd'hui d'abord, les suivantes se remplissent
+    // au fil des appels (les dates en cache ne consomment rien).
+    const MAX_DETAIL_FETCHES = 20;
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    const sortedDates = Object.keys(homeworks.json.data).sort((a, b) => {
+      const da = Date.parse(`${a}T00:00:00Z`);
+      const dbp = Date.parse(`${b}T00:00:00Z`);
+      const ra = Number.isNaN(da) ? Infinity : Math.abs(da - today.getTime());
+      const rb = Number.isNaN(dbp) ? Infinity : Math.abs(dbp - today.getTime());
+      return ra - rb;
+    });
+    let detailFetches = 0;
+    for (const date of sortedDates) {
+      const cacheKey = `hwc:${eleveId}:${date}`;
+      let dayMap = await getCacheValue(cacheKey).catch(() => null);
+      if (!dayMap || typeof dayMap !== "object") {
+        if (detailFetches >= MAX_DETAIL_FETCHES) continue;
+        detailFetches++;
+        try {
+          const detailUrl =
+            `https://api.ecoledirecte.com/v3/Eleves/${eleveId}/cahierdetexte/${date}.awp?verbe=get`;
+          const detailResponse = await readResponse(
+            await postED(
+              detailUrl,
+              token,
+              cookieHeader,
+              `data=${JSON.stringify({})}`
+            )
+          );
+          const matieres = detailResponse.json?.data?.matieres;
+          if (Array.isArray(matieres)) {
+            dayMap = {};
+            for (const matiere of matieres) {
+              const idDevoir = matiere?.aFaire?.idDevoir ?? matiere?.id;
+              if (idDevoir) {
+                const contenuBrut =
+                  matiere?.aFaire?.contenu ??
+                  matiere?.aFaire?.contenuDeSeance?.contenu ??
+                  null;
+                let decoded = null;
+                if (contenuBrut) {
+                  try { decoded = atob(contenuBrut); } catch { decoded = null; }
+                }
+                dayMap[idDevoir] = decoded;
+              }
+            }
+            await setCacheValue(cacheKey, dayMap, 10800).catch(() => {});
+          }
+        } catch { /* une date en échec ne doit pas faire échouer tout l'appel */ }
+      }
+      if (dayMap && typeof dayMap === "object") {
+        Object.assign(homeworkDetails, dayMap);
       }
     }
   }
