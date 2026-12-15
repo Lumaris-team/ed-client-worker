@@ -49,6 +49,14 @@ async function timetableSnapshotFromD1(env) {
   const db = env.SCHOOL_DATA;
   if (!db) return null;
   try {
+    // La table n'existe que si un sync/store a déjà abouti — sans ce
+    // CREATE, chaque lecture sur une base vierge loguait « d1_run ERROR:
+    // no such table » (attrapé, mais bruit dans les logs worker).
+    await db.prepare(`CREATE TABLE IF NOT EXISTS ed_timetable (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      payload TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    )`).run();
     const row = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
     if (!row?.payload) return null;
     const parsed = JSON.parse(row.payload);
