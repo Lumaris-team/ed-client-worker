@@ -4,6 +4,7 @@ import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable } from "./timetable.js"
 import { EDsubjects, EDsubjectsFromMirrors } from "./subjects.js"
 import { EDsessionStatus, EDimportSession, EDimportGtk, EDimportFull, EDloginCredentials } from "./session.js"
+import { EDhomeworksMaybeMirror, EDgradesMaybeMirror, EDaveragesMaybeMirror, EDnewgradesMaybeMirror } from "./mirrors.js"
 import { EDworkspaces, EDcloudList, EDcloudMkdir, EDcloudRename, EDcloudDelete, EDcloudUpload } from "./files.js"
 import { EDsync } from "./sync.js"
 
@@ -109,25 +110,27 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
     subpath === "grades" && 
     method === "GET"
   ) {
-    return await EDgrades (env, informations, filter)
+    // ED bloque l'egress worker → chaque endpoint retombe sur les miroirs
+    // D1 (school_data) remplis par les imports client / le cron.
+    return await EDgradesMaybeMirror (env, informations, filter, () => EDgrades (env, informations, filter))
   
   } else if (
     subpath === "averages" && 
     method === "GET"
   ) {
-    return await EDaverages (await EDgrades (env, informations, true))
+    return await EDaveragesMaybeMirror (env, informations, () => EDgrades (env, informations, true))
   
   } else if (
     subpath === "new-grades" && 
     method === "GET"
   ) {
-    return await EDnewgrades (await EDgrades (env, informations, true))
+    return await EDnewgradesMaybeMirror (env, informations, () => EDgrades (env, informations, true))
   
   } else if (
     subpath === "homeworks" && 
     method === "GET"
   ) {
-    return await EDhomeworks (env, informations, filter)
+    return await EDhomeworksMaybeMirror (env, informations, filter, () => EDhomeworks (env, informations, filter))
   
   } else if (
     subpath === "homeworks" && 
