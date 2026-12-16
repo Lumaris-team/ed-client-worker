@@ -125,6 +125,14 @@ async function ensureTimetableTable(db) {
   ttReady = true;
 }
 
+// Toutes les tables miroirs en une fois — utilisé par les lecteurs D1
+// (ex. EDsubjectsFromMirrors) qui ne passent pas par EDsync.
+export async function ensureMirrorTables(db) {
+  await ensureMarksTable(db);
+  await ensureHomeworksTable(db);
+  await ensureTimetableTable(db);
+}
+
 // ---------- helpers ----------
 
 function norm(v: any): string {

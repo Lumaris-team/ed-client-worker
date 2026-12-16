@@ -2,7 +2,7 @@ import { EDinformations, EDanswerQCM } from "./informations.js";
 import { EDgrades, EDaverages, EDnewgrades } from "./grades.js"
 import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable } from "./timetable.js"
-import { EDsubjects } from "./subjects.js"
+import { EDsubjects, EDsubjectsFromMirrors } from "./subjects.js"
 import { EDsessionStatus, EDimportSession, EDimportGtk, EDimportFull, EDloginCredentials } from "./session.js"
 import { EDworkspaces, EDcloudList, EDcloudMkdir, EDcloudRename, EDcloudDelete, EDcloudUpload } from "./files.js"
 import { EDsync } from "./sync.js"
@@ -147,7 +147,14 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
     subpath === "subjects" &&
     method === "GET"
   ) {
-    return await EDsubjects (env, informations)
+    const liveSubjects = await EDsubjects (env, informations)
+    // ED bloque l'egress worker → le live remonte souvent une liste vide.
+    // Les miroirs D1 (remplis par les payloads des clients via session/full)
+    // prennent alors le relais — c'est eux qui alimentent subjects-sync.
+    if (liveSubjects?.qcm_required || (Array.isArray(liveSubjects?.subjects) && liveSubjects.subjects.length > 0)) {
+      return liveSubjects
+    }
+    return await EDsubjectsFromMirrors (env)
   
   } else {
     return "There is no ed features matching with your request"
