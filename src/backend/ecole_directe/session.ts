@@ -1,6 +1,7 @@
 import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
 import { edLogin, EDinformations, triggerEdRefresh } from "./informations.js";
+import { saveEdSession } from "./session_d1.js";
 import { EDtimetable } from "./timetable.js";
 import { EDhomeworks } from "./homeworks.js";
 import { EDgrades, EDaverages } from "./grades.js";
@@ -75,8 +76,25 @@ export async function EDimportSession(env, body) {
     }
   }
 
+  // Le gtk du client (iOS / navigateur) est enregistré EN MÊME TEMPS que le
+  // token : getGtk() le réutilise quand ED bloque gtk=1 depuis les IPs
+  // workers, et le miroir D1 le rend disponible à tous les colos/crons.
+  let gtk = body?.gtk ? String(body.gtk).trim() : "";
+  if (!gtk) {
+    const gtkCookie = cookies.find((c) => /^GTK=/i.test(c));
+    gtk = gtkCookie?.match(/^GTK=([^;\s]+)/i)?.[1] || "";
+  }
+  if (gtk) {
+    session.gtk = gtk;
+    await setCacheValue("edGtk", {
+      gtk,
+      cookies: cookies.length ? cookies : [`GTK=${gtk}`],
+    });
+  }
+
   await setCacheValue("edToken", session);
   await setCacheValue("edTokenTime", Math.floor(Date.now() / 60000));
+  await saveEdSession(env, session);
 
   return { ok: true, warm: true, eleveId: session.eleveId ?? json?.data?.accounts?.[0]?.id ?? null };
 }
@@ -148,6 +166,7 @@ export async function EDimportGtk(env, body) {
   await setCacheValue("edToken", session);
   await setCacheValue("edTokenTime", Math.floor(Date.now() / 60000));
   await setCacheValue("edPendingLogin", null);
+  await saveEdSession(env, session);
 
   return {
     ok: true,
