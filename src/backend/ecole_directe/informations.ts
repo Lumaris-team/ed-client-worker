@@ -2,6 +2,7 @@ import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 import { EDsync } from "./sync.js";
+import { saveEdSession, restoreEdSession } from "./session_d1.js";
 
 const ED_USER_AGENT = "Lumaris-Dashboard/1.0";
 
@@ -91,6 +92,9 @@ async function getGtk(env) {
     await setCacheValue("edGtk", { gtk: fresh.gtk, cookies: fresh.cookies });
     return fresh;
   } catch (e) {
+    // La cache edGtk est par point de présence — le miroir D1 peut en
+    // détenir un (fourni par l'iPhone/le navigateur lors du dernier import).
+    await restoreEdSession(env).catch(() => null);
     const warm = await getCacheValue("edGtk");
     if (warm?.gtk) {
       const cookies = Array.isArray(warm.cookies) && warm.cookies.length
@@ -162,6 +166,8 @@ async function cacheSession(env, session) {
     await setCacheValue("edGtk", { gtk: session.gtk, cookies: session.cookies });
   }
   await setCacheValue("edPendingLogin", null);
+  // Miroir D1 : n'importe quel cron/colo peut restaurer gtk + token.
+  await saveEdSession(env, session);
 }
 
 // Posts the chosen proposition to ÉcoleDirecte, then re-logins with the
@@ -233,6 +239,20 @@ export async function EDinformations(env, new_token) {
   ) {
     return await getCacheValue("edToken")
   };
+
+  // Session froide : la Cache API est par point de présence — le cron
+  // EDsync ou cette requête peut tomber sur un autre colo que celui qui a
+  // stocké la session. Le miroir D1 (school_data.ed_session) restaure le
+  // gtk toujours, et le token tant qu'il a moins de 29 min.
+  if (new_token !== true) {
+    await restoreEdSession(env).catch(() => null);
+    const restored = await getCacheValue("edToken");
+    const restoredTime = await getCacheValue("edTokenTime");
+    if (restored?.token && restoredTime &&
+        (Math.floor(Date.now() / 60000) - Number(restoredTime)) < 29) {
+      return restored;
+    }
+  }
 
   const userAgent = edUserAgent(env);
   const user = env.ED_USERNAME || env.ED_USER;
