@@ -311,7 +311,14 @@ export async function EDtimetable(env, informations, filter) {
     // ED injoignable depuis l'egress worker : servir le dernier snapshot D1
     // plutôt qu'une grille vide — les clients affichent le planning connu.
     const snapshot = await timetableSnapshotFromD1(env);
-    return snapshot ?? edt;
+    if (snapshot) return snapshot;
+    // Pas de snapshot non plus : signaler l'échec au lieu d'une grille vide
+    // (sinon l'app affiche un planning vide sans explication).
+    return {
+      ...edt,
+      ed_unreachable: true,
+      error: "ÉcoleDirecte est injoignable pour le moment — reconnecte-toi pour charger l'emploi du temps.",
+    };
   }
 
   const lundiSemaineA = startOfWeek(new Date());
