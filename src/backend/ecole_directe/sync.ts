@@ -235,8 +235,11 @@ function extractHomeworkFields(devoir) {
 // serialized form (statut/libelle/motif field names vary across ED versions).
 function isCancelledCourse(entry: any): boolean {
   if (!entry || typeof entry !== "object") return false;
-  if (entry.annule === true || entry.annulee === true) return true;
-  return /annul/i.test(JSON.stringify(entry));
+  // ED renvoie `isAnnule` (booléen) sur chaque cours : une regex sur tout le
+  // JSON matchait « isAnnule: false » et marquait tous les cours comme annulés.
+  const flag = entry.isAnnule;
+  return entry.annule === true || entry.annulee === true
+    || flag === true || flag === 1 || flag === "true";
 }
 
 function courseLabel(entry: any): string {
