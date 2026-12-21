@@ -28,6 +28,41 @@ async function ensureTable(db) {
   ready = true;
 }
 
+// UUID d'appareil stable pour l'auth « mobile » ED (sesouvenirdemoi+uuid)
+// — comme l'app officielle : ED mémorise l'appareil et ne redemande le QCM
+// 2FA qu'une fois par device. La Cache API est par colo → D1 pour que tous
+// les points de présence partagent le même « appareil ». Surchargeable via
+// la variable ED_DEVICE_UUID.
+let deviceReady = false;
+async function ensureDeviceTable(db) {
+  if (deviceReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS ed_device (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    uuid TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  )`).run();
+  deviceReady = true;
+}
+
+export async function getEdDeviceUUID(env) {
+  if (env?.ED_DEVICE_UUID) return env.ED_DEVICE_UUID;
+  const db = env?.SCHOOL_DATA;
+  if (!db) return crypto.randomUUID();
+  try {
+    await ensureDeviceTable(db);
+    const row = await db.prepare("SELECT uuid FROM ed_device WHERE id = 1").first();
+    if (row?.uuid) return row.uuid;
+    const uuid = crypto.randomUUID();
+    await db.prepare(
+      `INSERT INTO ed_device (id, uuid, updated_at) VALUES (1, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET uuid = excluded.uuid, updated_at = excluded.updated_at`
+    ).bind(uuid, new Date().toISOString()).run();
+    return uuid;
+  } catch {
+    return crypto.randomUUID();
+  }
+}
+
 function parseCookies(raw) {
   try {
     const parsed = JSON.parse(raw || "[]");

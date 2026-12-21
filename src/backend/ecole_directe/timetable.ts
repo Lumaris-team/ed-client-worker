@@ -68,8 +68,8 @@ async function timetableSnapshotFromD1(env) {
 }
 
 export async function EDtimetable(env, informations, filter) {
-  const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0";
-  const ED_VERSION = "4.101.4";
+  const ED_USER_AGENT = env.USER_AGENT || "EDMOBILE";
+  const ED_VERSION = "6.15.1";
   function normalizeCookieHeader(rawCookies) {
     if (!rawCookies) return "";
     const text = Array.isArray(rawCookies)

@@ -505,7 +505,17 @@ async function createTaskFromHomework(env, tdb, item): Promise<boolean> {
 
   const { results: cols } = await tdb.prepare("PRAGMA table_info(tasks)").all();
   const names = new Set((cols || []).map((c: any) => c.name));
-  const entries = Object.entries({ ...fields, task_id: max + 1, validated: 0 })
+  // Mêmes défauts que CREATE_DEFAULTS du main-client-worker : les colonnes
+  // NOT NULL sans valeur feraient échouer l'INSERT (ex. is_done).
+  const CREATE_DEFAULTS: Record<string, any> = {
+    path: "/",
+    is_done: 0,
+    remind: 0,
+    is_homework: 0,
+    push_tasks: 0,
+    frequency: "custom",
+  };
+  const entries = Object.entries({ ...CREATE_DEFAULTS, ...fields, task_id: max + 1, validated: 0 })
     .filter(([k]) => names.has(k));
   if (!entries.length) return false;
   const keys = entries.map(([k]) => k);

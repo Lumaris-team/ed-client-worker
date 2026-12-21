@@ -2,9 +2,9 @@ import { edFetch } from "./net.js";
 import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 import { EDsync } from "./sync.js";
-import { saveEdSession, restoreEdSession } from "./session_d1.js";
+import { saveEdSession, restoreEdSession, getEdDeviceUUID } from "./session_d1.js";
 
-const ED_USER_AGENT = "Lumaris-Dashboard/1.0";
+const ED_USER_AGENT = "EDMOBILE";
 
 function edUserAgent(env) {
   return env.USER_AGENT || ED_USER_AGENT;
@@ -55,7 +55,7 @@ function tryAutoAnswerQCM(question, propositions, env) {
 // fall back to the client-provided/cached GTK (edGtk) in that case.
 // Version de l'app mobile ED — le serveur l'exige à jour sur les endpoints
 // sensibles (doubleauth refuse les tokens émis sous une version trop ancienne).
-const ED_APP_VERSION = "4.101.4";
+const ED_APP_VERSION = "6.15.1";
 
 async function fetchGtk(env) {
   const userAgent = edUserAgent(env);
@@ -65,8 +65,6 @@ async function fetchGtk(env) {
     headers: {
       "User-Agent": userAgent,
       "Accept": "application/json, text/plain, */*",
-      "Referer": "https://www.ecoledirecte.com/",
-      "Origin": "https://www.ecoledirecte.com"
     }
   });
   const cookies = [];
@@ -114,11 +112,15 @@ export async function edLogin(env, { gtk, cookies, isRelogin = false, extraFa = 
   const password = env.ED_PASSWORD;
   const apiVersion = ED_APP_VERSION;
 
+  // Auth « mobile » (sesouvenirdemoi + uuid stable) comme l'app officielle —
+  // le chemin « classique » (uuid vide) renvoie 70018 resCountNotes côté ED
+  // depuis que Aplim l'a cassé pour les clients tiers.
   const payload: any = {
     identifiant: user,
     motdepasse: password,
     isReLogin: isRelogin,
-    uuid: ""
+    sesouvenirdemoi: true,
+    uuid: await getEdDeviceUUID(env)
   };
   // Le client web envoie cn/cv à la fois au niveau racine du payload ET dans
   // fa[] — n'envoyer que fa[] fait rejeter le challenge (« identifiants
@@ -134,8 +136,6 @@ export async function edLogin(env, { gtk, cookies, isRelogin = false, extraFa = 
       "Content-Type": "application/x-www-form-urlencoded",
       "User-Agent": userAgent,
       "Accept": "application/json, text/plain, */*",
-      "Referer": "https://www.ecoledirecte.com/",
-      "Origin": "https://www.ecoledirecte.com",
       "X-Gtk": gtk,
       "Cookie": cookies.join("; ")
     },
@@ -315,8 +315,6 @@ export async function EDinformations(env, new_token) {
       "Content-Type": "application/x-www-form-urlencoded",
       "Accept": "application/json, text/plain, */*",
       "User-Agent": userAgent,
-      "Referer": "https://www.ecoledirecte.com/",
-      "Origin": "https://www.ecoledirecte.com",
       "X-Token": pendingToken,
       "Cookie": first.cookies.join("; "),
     };

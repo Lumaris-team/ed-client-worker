@@ -56,8 +56,8 @@ export function enrichHomeworkPayload(json) {
 }
 
 export async function EDhomeworks(env, informations, filter) {
-  const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0";
-  const ED_VERSION = "4.101.4";
+  const ED_USER_AGENT = env.USER_AGENT || "EDMOBILE";
+  const ED_VERSION = "6.15.1";
   function normalizeCookieHeader(rawCookies) {
     if (!rawCookies) return "Cookies error";
     const text = Array.isArray(rawCookies)
@@ -305,8 +305,8 @@ export async function EDhomeworks(env, informations, filter) {
 }
 
 export async function EDhomeworksDone(env, informations, id, done) {
-  const ED_USER_AGENT = env.USER_AGENT || "Lumaris-Dashboard/1.0";
-  const ED_VERSION = "4.101.4";
+  const ED_USER_AGENT = env.USER_AGENT || "EDMOBILE";
+  const ED_VERSION = "6.15.1";
   function toBool(v) {
     if (typeof v === "boolean") return v;
     if (typeof v === "string") return v.toLowerCase() === "true";
