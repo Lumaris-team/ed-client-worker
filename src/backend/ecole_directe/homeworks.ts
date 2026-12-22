@@ -2,6 +2,12 @@ import { edFetch } from "./net.js";
 import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
 
+function decodeHomework(raw: string) {
+  const bytes = Uint8Array.from(atob(raw), c => c.charCodeAt(0));
+  try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(bytes); }
+  catch { return new TextDecoder("windows-1252").decode(bytes); }
+}
+
 function stripHtml(html) {
   if (!html) return null;
   let text = String(html)
@@ -48,7 +54,7 @@ export function enrichHomeworkPayload(json) {
         ?? null;
       if (!brut || typeof brut !== "string") continue;
       try {
-        devoir.contenu = stripHtml(atob(brut));
+        devoir.contenu = stripHtml(decodeHomework(brut));
       } catch { /* pas du base64 — on laisse vide */ }
     }
   }
@@ -249,7 +255,7 @@ export async function EDhomeworks(env, informations, filter) {
                   null;
                 let decoded = null;
                 if (contenuBrut) {
-                  try { decoded = atob(contenuBrut); } catch { decoded = null; }
+                  try { decoded = decodeHomework(contenuBrut); } catch { decoded = null; }
                 }
                 dayMap[idDevoir] = decoded;
               }
@@ -264,11 +270,13 @@ export async function EDhomeworks(env, informations, filter) {
     }
   }
   for (const [date, devoirs] of Object.entries((homeworks.json?.data ?? {}) as Record<string, any[]>)) {
+    if (!Array.isArray(devoirs)) continue;
     homeworks.json.data[date] = devoirs.map((devoir) => ({
       ...devoir,
-      contenu: stripHtml(homeworkDetails[devoir.idDevoir] ?? null),
+      contenu: stripHtml(homeworkDetails[devoir.idDevoir] ?? devoir.contenu ?? null),
     }));
   }
+  enrichHomeworkPayload(homeworks.json);
   if (filter !== true) {
     return {
       ok:
@@ -309,6 +317,7 @@ export async function EDhomeworksDone(env, informations, id, done) {
   const ED_VERSION = "6.15.1";
   function toBool(v) {
     if (typeof v === "boolean") return v;
+    if (v === 1 || v === "1") return true;
     if (typeof v === "string") return v.toLowerCase() === "true";
     return false;
   }

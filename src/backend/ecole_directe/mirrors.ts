@@ -35,10 +35,8 @@ export async function EDhomeworksFromMirrors(env) {
     const done = Number(row.done) === 1;
     // Le flag « fait » vit dans la colonne done (basculé via EDhomeworksDone)
     // — on le réinjecte dans le devoir brut pour les clients qui le lisent.
-    if (done) {
-      devoir.fait = true;
-      if (devoir.aFaire && typeof devoir.aFaire === "object") devoir.aFaire.fait = true;
-    }
+    devoir.fait = done;
+    if (devoir.aFaire && typeof devoir.aFaire === "object") devoir.aFaire.fait = done;
     const key = row.date || "sans-date";
     (data[key] ||= []).push(devoir);
   }

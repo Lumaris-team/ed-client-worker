@@ -82,7 +82,8 @@ export function formatEDGrades(notesJson) {
     const now = new Date();
     const dateActuel = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     if (dateActuel >= debut && dateActuel <= fin) {
-      filtered_note.trimetre = periode;
+      filtered_note.trimestre = periode;
+      filtered_note.trimetre = periode; // Legacy clients
       break;
     }
   }
@@ -257,6 +258,7 @@ export async function EDgrades(env, informations, filter) {
 export async function EDaverages(filtered_note) {
   const result = {};
   for (const [trimestre, matieres] of Object.entries(filtered_note)) {
+    if (!matieres || ["trimetre", "trimestre"].includes(trimestre)) continue;
     let totalGeneral = 0;
     let coefGeneral = 0;
     result[trimestre] = {
@@ -266,24 +268,15 @@ export async function EDaverages(filtered_note) {
     for (const [matiere, notes] of Object.entries(matieres)) {
       let total = 0;
       let coefTotal = 0;
+      if (!Array.isArray(notes)) continue;
       for (const note of notes) {
-        const valeur = parseFloat(
-          String(note.note).replace(",", ".")
-        );
-        const noteSur = parseFloat(
-          String(note.noteSur).replace(",", ".")
-        );
-        const coef = parseFloat(
-          String(note.coefficient).replace(",", ".")
-        );
-        if (
-          (isNaN(valeur) ||
-          isNaN(noteSur) ||
-          isNaN(coef)) &&
-          String(note.significatif).replace(",", ".") === "false"
-        ) {
-          continue;
-        }
+        // The historical field "significatif" contains ED's nonSignificatif flag.
+        if (!note || [true, 1, "1", "true"].includes(note.significatif)) continue;
+        const decimal = value => String(value ?? "").trim().replace(",", ".");
+        const valeur = Number(decimal(note.note));
+        const noteSur = Number(decimal(note.noteSur) || "20");
+        const coef = Number(decimal(note.coefficient) || "1");
+        if (!decimal(note.note) || ![valeur, noteSur, coef].every(Number.isFinite) || noteSur <= 0 || coef <= 0) continue;
         const note20 = (valeur / noteSur) * 20;
         total += note20 * coef;
         coefTotal += coef;
