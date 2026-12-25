@@ -25,11 +25,12 @@ import { EDsync } from "./backend/ecole_directe/sync.js";
 // { qcm_required: true, question, propositions } — the caller must relay it
 // to the end user and POST the answer to /qcm before retrying.
 
-const JSON_HEADERS = { "Content-Type": "application/json" };
+const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
 
 export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
+    if (url.origin !== "https://ed.internal") return new Response(null, {status:404});
     const method = request.method;
 
     let body = null;
@@ -53,7 +54,7 @@ export default {
       if (subpath.startsWith("files/download/") && method === "GET") {
         const informations: any = await EDinformations(env, false);
         if (informations?.qcm_required) {
-          return new Response(JSON.stringify(informations), { headers: JSON_HEADERS });
+          return new Response(JSON.stringify({error:"ed_reconnect"}), { status:409, headers: JSON_HEADERS });
         }
         const unc = decodeURIComponent(subpath.slice("files/download/".length));
         return await EDfileDownload(env, informations, unc);
@@ -61,7 +62,7 @@ export default {
       const result = await EDfunction(env, subpath, method, request.headers, body, ctx);
       return new Response(JSON.stringify(result), { headers: JSON_HEADERS });
     } catch (e) {
-      console.error("ED API ERROR:", e?.stack || e);
+      console.error("School data request failed");
       const message = e?.message || "ED error";
       // Session-cold marker: the client (e.g. iOS native login) can detect
       // this and provide a session obtained from a non-blocked IP. Covers the
@@ -69,8 +70,8 @@ export default {
       // 2FA errors — so the caller always gets the last D1 snapshot in
       // parallel instead of a bare error.
       const sessionCold = /GTK|relais|HTTP 40[13]|login|token|QCM|2FA|Session|identifiant|motdepasse|auth/i.test(message);
-      return new Response(JSON.stringify({ error: message, ed_session_cold: sessionCold }), {
-        status: 500,
+      return new Response(JSON.stringify({ error: "ÉcoleDirecte indisponible.", ed_session_cold: sessionCold }), {
+        status: sessionCold ? 409 : 502,
         headers: JSON_HEADERS,
       });
     }
@@ -84,9 +85,9 @@ export default {
       (async () => {
         try {
           const result = await EDsync(env, { force: true });
-          console.log("ED sync cron:", JSON.stringify(result));
+          console.log("School sync finished");
         } catch (e) {
-          console.error("ED sync cron failed:", e?.stack || e);
+          console.error("School sync failed");
         }
       })()
     );

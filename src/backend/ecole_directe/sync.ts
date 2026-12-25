@@ -189,7 +189,7 @@ function flattenHomeworks(payload) {
   for (const [date, list] of Object.entries<any>(data)) {
     if (!Array.isArray(list)) continue;
     for (const devoir of list) {
-      const id = devoir?.idDevoir ?? devoir?.id;
+      const id = devoir?.aFaire?.idDevoir ?? devoir?.idDevoir ?? devoir?.aFaire?.id ?? devoir?.id;
       if (id === null || id === undefined) continue;
       map.set(String(id), { devoir, date });
     }
@@ -225,7 +225,7 @@ function extractHomeworkFields(devoir) {
   return {
     title: typeof title === "string" ? title : title != null ? String(title) : null,
     subject: typeof subject === "string" ? subject : subject != null ? String(subject) : null,
-    done: doneRaw ? 1 : 0,
+    done: [1,true,"1","true"].includes(doneRaw) ? 1 : 0,
   };
 }
 
@@ -254,7 +254,7 @@ function courseLabel(entry: any): string {
 function courseKey(entry: any): string {
   const pick = (v: any) => norm(typeof v === "object" && v !== null ? (v.libelle ?? v.nom ?? v.id) : v);
   return [
-    pick(entry?.debut), pick(entry?.fin),
+    pick(entry?.date), pick(entry?.horaireDebut ?? entry?.debut), pick(entry?.horaireFin ?? entry?.fin),
     pick(entry?.salle),
     courseLabel(entry),
   ].join("|");
@@ -453,7 +453,7 @@ async function createTaskFromHomework(env, tdb, item): Promise<boolean> {
 
   let fields: any = {};
   let evaluation = false;
-  if (env.AI_CLIENT) {
+  if (env.AI_CLIENT && await automaticHomeworkAI(env)) {
     try {
       const res = await env.AI_CLIENT.fetch(new Request("https://ai.internal/enrich-homework", {
         method: "POST",
@@ -564,7 +564,7 @@ async function createTasksForHomeworks(env, db): Promise<any> {
         } else skipped++;
       } catch (e: any) {
         failed++;
-        console.error(`EDsync task creation failed for devoir ${hwId}:`, e?.message || e);
+        console.error("EDsync task creation failed for devoir");
       }
     }
     return { pending: pending.length, created, skipped, failed };
@@ -598,7 +598,7 @@ async function applyHomeworkTaskUpdate(env, tdb, hw, task): Promise<string> {
   let fields: any = {};
   let evaluation: boolean | null = null;
   let summary = "";
-  if (env.AI_CLIENT) {
+  if (env.AI_CLIENT && await automaticHomeworkAI(env)) {
     try {
       const res = await env.AI_CLIENT.fetch(new Request("https://ai.internal/update-homework-task", {
         method: "POST",
@@ -685,7 +685,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
         ).bind(hwId).run().catch(() => {});
       } catch (e: any) {
         failed++;
-        console.error(`EDsync task update failed for devoir ${hwId}:`, e?.message || e);
+        console.error("EDsync task update failed for devoir");
       }
     }
     return { pending: pending.length, updated, flagged, no_task: noTask, failed };
@@ -713,7 +713,7 @@ async function syncTimetable(db, tt): Promise<{ stored: boolean; newlyCancelled:
   await db.prepare(
     "INSERT INTO ed_timetable (id, payload, created_at) VALUES (1, ?, ?) " +
     "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at"
-  ).bind(JSON.stringify({ semaineA: clean.semaineA, semaineB: clean.semaineB }), new Date().toISOString()).run();
+  ).bind(JSON.stringify({ semaineA: clean.semaineA, semaineB: clean.semaineB, weekStart:clean.weekStart }), new Date().toISOString()).run();
 
   const nowCancelled = cancelledCourses(clean);
   const newlyCancelled: { label: string; day: string }[] = [];
@@ -767,7 +767,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
   // 3b. Homeworks → homeworks table (signature diff). Task creation and
   // updates are deferred to syncTasksAndNotify — they call ai-client-worker
   // and must not block a client-facing request.
-  if (homeworks && typeof homeworks === "object" && !homeworks.error) {
+  if (homeworks && typeof homeworks === "object" && !homeworks.error && Number(homeworks.code ?? 200) === 200 && homeworks.data) {
     try {
       const hw = await syncHomeworks(db, homeworks);
       result.homeworks = { inserted: hw.inserted, modified: hw.modified, deleted: hw.deleted, restored: hw.restored, unchanged: hw.unchanged };
@@ -781,7 +781,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
   }
 
   // 3c. Timetable → ed_timetable snapshot + cancelled-course diff.
-  if (timetable && typeof timetable === "object" && !timetable.error && timetable.semaineA && timetable.semaineB) {
+  if (timetable && typeof timetable === "object" && !timetable._mirror && !timetable.error && timetable.semaineA && timetable.semaineB) {
     try {
       const t = await syncTimetable(db, timetable);
       result.timetable = { stored: t.stored, cancelled: t.newlyCancelled.length };
@@ -943,7 +943,7 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   const result: any = { source: "client_payloads" };
 
   const notesJson = payloads?.grades?.notes ?? (payloads?.grades?.data?.notes ? payloads.grades : null);
-  if (notesJson?.data?.notes) {
+  if (Number(notesJson?.code ?? 200) === 200 && Array.isArray(notesJson?.data?.notes)) {
     try {
       feeds.grades = formatEDGrades(notesJson);
     } catch (e: any) {
@@ -952,7 +952,7 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
     }
   }
   const hwPayload = payloads?.homeworks;
-  if (hwPayload?.data) feeds.homeworks = enrichHomeworkPayload(hwPayload);
+  if (Number(hwPayload?.code ?? 200) === 200 && hwPayload?.data) feeds.homeworks = enrichHomeworkPayload(hwPayload);
   feeds.timetable = timetableGridFromPayload(payloads?.timetable);
 
   const { result: mirrorResult, state } = await syncMirrors(env, db, feeds);
@@ -969,9 +969,18 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   };
 
   if (waitUntil) {
-    waitUntil(finish().catch((e) => console.error("EDsyncImported finish failed:", e?.message || e)));
+    waitUntil(finish().catch((e) => console.error("EDsyncImported finish failed")));
     result.deferred = true;
     return result;
   }
   return await finish();
+}
+
+// A missing setting, an unavailable database or a revoked choice must all
+// preserve the ordinary import without sending schoolwork to a model.
+export async function automaticHomeworkAI(env) {
+  try {
+    const row = await env.SCHOOL_DATA.prepare("SELECT homework_ai FROM privacy_choices WHERE id=1").first();
+    return row?.homework_ai === 1;
+  } catch { return false; }
 }

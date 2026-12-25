@@ -86,6 +86,8 @@ function walk(node, out, map, source, depth = 0) {
     for (const item of node) walk(item, out, map, source, depth + 1);
     return;
   }
+  if (source === "timetable" && node.libelle && !node.matiereEnseignee && (node.horaireDebut || node.start))
+    collect(out,map,null,null,node.libelle,source);
   // Native ED matière record (idMatiere / codeMatiere / libelleMatiere).
   if (
     node.idMatiere !== undefined ||
@@ -133,39 +135,27 @@ function subjectNamesFromGrades(grades) {
 }
 
 export async function EDsubjects(env, informations) {
+  const warnings = [];
+  const feeds = await Promise.allSettled([
+    EDhomeworks(env,informations,true),
+    EDtimetable(env,informations,true),
+    EDgrades(env,informations,true)
+  ]);
+  const data:any = {};
+  for (const [index,key] of ["homeworks","timetable","grades"].entries()) {
+    const feed = feeds[index];
+    if (feed.status === "fulfilled" && !feed.value?.error) data[key] = feed.value;
+    else warnings.push(key);
+  }
+  return subjectsFromFeeds(data,warnings);
+}
+
+export function subjectsFromFeeds(data:any,warnings:string[] = []) {
   const out = [];
   const map = new Map();
-  const warnings = [];
-
-  // 1) Homeworks — richest source: devoir.matiere carries ED ids.
-  try {
-    const hw = await EDhomeworks(env, informations, false);
-    if (hw?.qcm_required) return hw;
-    walk(hw?.homeworks?.json?.data ?? {}, out, map, "homeworks");
-  } catch (error) {
-    warnings.push(`homeworks: ${error?.message || error}`);
-  }
-
-  // 2) Timetable — cours names + any nested matière objects.
-  try {
-    const tt = await EDtimetable(env, informations, false);
-    if (tt?.qcm_required) return tt;
-    walk(tt?.timetable?.json ?? {}, out, map, "timetable");
-  } catch (error) {
-    warnings.push(`timetable: ${error?.message || error}`);
-  }
-
-  // 3) Grades — matière names only.
-  try {
-    const gr = await EDgrades(env, informations, true);
-    if (gr?.qcm_required) return gr;
-    for (const name of subjectNamesFromGrades(gr)) {
-      collect(out, map, null, null, name, "grades");
-    }
-  } catch (error) {
-    warnings.push(`grades: ${error?.message || error}`);
-  }
-
+  walk(data.homeworks?.data, out, map, "homeworks");
+  walk(data.timetable, out, map, "timetable");
+  for (const name of subjectNamesFromGrades(data.grades)) collect(out,map,null,null,name,"grades");
   return finalizeSubjects(out, map, warnings);
 }
 

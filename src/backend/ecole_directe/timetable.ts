@@ -1,51 +1,75 @@
 import { edFetch } from "./net.js";
 
 const GRID_DAYS = ["lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche"];
-const GRID_DAY_INDEX: Record<number, string> = {
-  0: "dimanche", 1: "lundi", 2: "mardi", 3: "mercredi",
-  4: "jeudi", 5: "vendredi", 6: "samedi",
-};
-
-// Raw emploidutemps.awp payload ({code, data:[…]} or {data:{cours:[…]}}) →
-// {semaineA:{jour:[…]}, semaineB:{…}}. Same bucketing as the web
-// cachedTimetableWeeks(): courses are sorted into the current Monday's week
-// and the following one, relative to now.
-export function timetableGridFromPayload(payload: any) {
-  const raw = payload?.data ?? payload?.json?.data;
-  const courses = Array.isArray(raw) ? raw : (Array.isArray(raw?.cours) ? raw.cours : null);
-  if (!courses?.length) return null;
-
-  const out: any = { semaineA: {}, semaineB: {} };
-  for (const w of ["semaineA", "semaineB"]) {
-    for (const d of GRID_DAYS) out[w][d] = [];
+const dayMS = 86400000;
+const paris = new Intl.DateTimeFormat("sv-SE", { timeZone:"Europe/Paris", dateStyle:"short", timeStyle:"medium" });
+function civil(value) {
+  const text = String(value ?? "");
+  if (value instanceof Date || /(?:Z|[+-]\d\d:?\d\d)$/.test(text)) {
+    const date = new Date(value);
+    return Number.isFinite(date.getTime()) ? paris.format(date) : "";
   }
+  return text;
+}
+function mondayOf(value) {
+  const date = new Date(civil(value).slice(0,10) + "T00:00:00Z");
+  return date.getTime() - ((date.getUTCDay()+6)%7)*dayMS;
+}
+function hm(value) {
+  const match = civil(value).match(/(?:^|[ T])([01]?\d|2[0-3]):([0-5]\d)/);
+  return match ? match[1].padStart(2,"0")+":"+match[2] : "";
+}
+function dateKey(ms) { return new Date(ms).toISOString().slice(0,10); }
 
-  const now = new Date();
-  const dow = now.getDay() === 0 ? 7 : now.getDay(); // lundi=1 … dimanche=7
-  const monday = new Date(now);
-  monday.setDate(now.getDate() - dow + 1);
-  monday.setHours(0, 0, 0, 0);
-  const weekStart = [monday, new Date(monday.getTime() + 7 * 86400000)];
-
+// Work in Paris school dates, independently of the Worker's UTC clock and DST.
+export function timetableGridFromPayload(payload: any, now = new Date()) {
+  if (Number(payload?.code ?? payload?.json?.code ?? 200) !== 200) return null;
+  const raw = Array.isArray(payload) ? payload : payload?.data ?? payload?.json?.data;
+  const courses = Array.isArray(raw) ? raw : raw?.cours;
+  if (!Array.isArray(courses)) return null;
+  const monday = mondayOf(now);
+  const out:any = { semaineA:{}, semaineB:{}, weekStart:dateKey(monday) };
+  for (const week of [out.semaineA,out.semaineB]) for (const day of GRID_DAYS) week[day] = [];
+  let dated = 0;
   for (const c of courses) {
-    const start = c?.horaireDebut ?? c?.start;
-    if (!start) continue;
-    const d = new Date(start);
-    if (Number.isNaN(d.getTime())) continue;
-    const dayName = GRID_DAY_INDEX[d.getDay()];
-    if (!dayName) continue;
-    const weekIdx = d >= weekStart[1] ? 1 : d >= weekStart[0] ? 0 : -1;
-    if (weekIdx === -1) continue;
-    out[weekIdx === 0 ? "semaineA" : "semaineB"][dayName].push(c);
+    const start = c?.horaireDebut || c?.start || c?.debut;
+    const date = [start,c?.start,c?.date,c?.dateDebut,c?.debut].map(civil).find(v=>/^\d{4}-\d\d-\d\d/.test(v))?.slice(0,10);
+    const time = hm(start);
+    if (!date || !time) continue;
+    const index = (Date.parse(date)-monday)/dayMS;
+    if (!Number.isInteger(index)) continue;
+    dated++;
+    if (index < 0 || index >= 14) continue;
+    const week = index < 7 ? out.semaineA : out.semaineB;
+    const isAnnule = [c.isAnnule,c.annule,c.annulee].some(v=>[true,1,"true","1"].includes(v));
+    const matiereEnseignee = c.matiereEnseignee || c.libelle || c.matiere?.libelle || c.matiere?.nom ||
+      (typeof c.matiere === "string" ? c.matiere : "");
+    week[GRID_DAYS[index%7]].push({...c,date,isAnnule,matiereEnseignee,horaireDebut:time,horaireFin:hm(c.horaireFin || c.end || c.fin)});
   }
+  if (courses.length && !dated) return null;
+  for (const week of [out.semaineA,out.semaineB]) for (const day of GRID_DAYS)
+    week[day].sort((a,b)=>a.horaireDebut.localeCompare(b.horaireDebut));
   return out;
+}
+
+export function rebaseTimetable(grid, at, now = new Date()) {
+  const origin = mondayOf(grid.weekStart || at);
+  if (!Number.isFinite(origin) || Math.abs(mondayOf(now)-origin) >= 14*dayMS) return null;
+  const courses = [];
+  for (const [i,week] of [grid.semaineA,grid.semaineB].entries()) {
+    for (const [j,day] of GRID_DAYS.entries()) {
+      for (const c of week?.[day] || []) courses.push({...c,date:c.date || dateKey(origin+(i*7+j)*dayMS)});
+    }
+  }
+  const result = timetableGridFromPayload({data:courses},now);
+  return result && {...result,_mirror:true,timetable_at:at};
 }
 
 // Last timetable mirror in school_data.ed_timetable (single-row table
 // written by EDsync / main-client-worker). Served when ED is unreachable
 // from the worker egress so clients keep rendering the last-known planning
 // instead of an empty grid. Returns null when absent/unusable.
-async function timetableSnapshotFromD1(env) {
+export async function timetableSnapshotFromD1(env) {
   const db = env.SCHOOL_DATA;
   if (!db) return null;
   try {
@@ -57,11 +81,12 @@ async function timetableSnapshotFromD1(env) {
       payload TEXT NOT NULL,
       created_at TEXT NOT NULL
     )`).run();
-    const row = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
+    const row = await db.prepare("SELECT payload, created_at FROM ed_timetable WHERE id = 1").first();
     if (!row?.payload) return null;
     const parsed = JSON.parse(row.payload);
-    if (parsed?.semaineA && parsed?.semaineB) return parsed;
-    return timetableGridFromPayload({ data: parsed?.raw ?? parsed });
+    if (parsed?.semaineA && parsed?.semaineB) return rebaseTimetable(parsed,row.created_at);
+    const grid = timetableGridFromPayload({ data: parsed?.raw ?? parsed });
+    return grid && {...grid,_mirror:true,timetable_at:row.created_at};
   } catch {
     return null;
   }
@@ -203,10 +228,10 @@ export async function EDtimetable(env, informations, filter) {
   const source = informations?.resp ?? informations?.json ?? informations ?? {};
   const login = source?.originalLogin ?? source;
   const account = login?.data?.accounts?.[0] ?? source?.data?.accounts?.[0] ?? null;
-  const token = source?.token ?? login?.token ?? account?.token ?? null;
-  const eleveId = source?.eleveId ?? account?.id ?? null;
-  const cookieHeader = normalizeCookieHeader(source?.cookies ?? informations?.cookies);
-  const gtk = extractGtk(source?.cookies ?? informations?.cookies);
+  const token = informations?.token ?? source?.token ?? login?.token ?? account?.token ?? null;
+  const eleveId = informations?.eleveId ?? source?.eleveId ?? account?.id ?? null;
+  const cookieHeader = normalizeCookieHeader(informations?.cookies ?? source?.cookies);
+  const gtk = extractGtk(informations?.cookies ?? source?.cookies);
   if (!token || !eleveId) {
     return {
       ok: false,
@@ -214,7 +239,11 @@ export async function EDtimetable(env, informations, filter) {
       received: informations ?? null,
     };
   }
-  const range = resolveRange(source);
+  const now = new Date();
+  const monday = mondayOf(now);
+  const range = filter === true
+    ? {dateDebut:dateKey(monday), dateFin:dateKey(monday + 13*dayMS), avecTrous:false}
+    : resolveRange(source);
   const urls = [
     `https://api.ecoledirecte.com/v3/E/${eleveId}/emploidutemps.awp?verbe=get`,
     `https://api.ecoledirecte.com/v3/Eleves/${eleveId}/emploidutemps.awp?verbe=get`,
@@ -234,17 +263,21 @@ export async function EDtimetable(env, informations, filter) {
   let attempt = null;
   let endpointUsed = null;
   for (const url of urls) {
-    const res = await tryEndpoint(url, token, cookieHeader, primaryBody, fallbackBody);
+    const res = await tryEndpoint(url, token, cookieHeader, primaryBody, fallbackBody).catch(()=>null);
+    if (!res) continue;
     attempt = res;
     endpointUsed = url;
     const code = res.chosen.json?.code ?? null;
     const valid =
       res.chosen.status >= 200 &&
       res.chosen.status < 300 &&
-      code !== 520 &&
-      code !== 525 &&
-      code !== 403;
+      Number(code ?? 200) === 200 && res.chosen.json?.data != null;
     if (valid) break;
+  }
+  if (!attempt) {
+    const backup = filter === true ? await timetableSnapshotFromD1(env) : null;
+    if (backup) return backup;
+    throw new Error("Session ÉcoleDirecte indisponible.");
   }
   const timetable = attempt.chosen;
   const timetableCode = timetable.json?.code ?? null;
@@ -279,120 +312,11 @@ export async function EDtimetable(env, informations, filter) {
       originalLogin: login ?? null,
     };
   };
-  const jours = [
-    "lundi",
-    "mardi",
-    "mercredi",
-    "jeudi",
-    "vendredi",
-    "samedi"
-  ];
-
-  const result = {
-    semaineA: {},
-    semaineB: {}
-  };
-
-  const edt: any = {
-    semaineA: {},
-    semaineB: {}
-  };
-
-  // Si la sonde a échoué sur les 3 URLs (session morte, ED 403 l'egress
-  // worker…), les 12 appels journaliers échoueraient à l'identique et
-  // exploseraient le quota de sous-requêtes : on rend la grille vide.
-  const probeValid =
-    timetable.status >= 200 &&
-    timetable.status < 300 &&
-    timetableCode !== 520 &&
-    timetableCode !== 525 &&
-    timetableCode !== 403;
-  if (!probeValid) {
-    // ED injoignable depuis l'egress worker : servir le dernier snapshot D1
-    // plutôt qu'une grille vide — les clients affichent le planning connu.
-    const snapshot = await timetableSnapshotFromD1(env);
-    if (snapshot) return snapshot;
-    // Pas de snapshot non plus : signaler l'échec au lieu d'une grille vide
-    // (sinon l'app affiche un planning vide sans explication).
-    return {
-      ...edt,
-      ed_unreachable: true,
-      error: "ÉcoleDirecte est injoignable pour le moment — reconnecte-toi pour charger l'emploi du temps.",
-    };
-  }
-
-  const lundiSemaineA = startOfWeek(new Date());
-  const lundiSemaineB = addDays(lundiSemaineA, 7);
-
-  // Sous-requêtes Workers (gratuit) : 50/appel, partagées avec EDsync qui
-  // lance grades+homeworks+timetable en parallèle. L'ancienne boucle tentait
-  // 3 URLs × 2 bodies par jour → ~72 fetchs → « too many subrequests ».
-  // On utilise d'abord l'endpointHaving gagné la sonde (1 tryEndpoint =
-  // ≤2 fetchs/jour) et les autres URLs seulement en secours.
-  const dayUrls = [endpointUsed, ...urls.filter((u) => u !== endpointUsed)].filter(Boolean);
-
-  for (const [nomSemaine, lundiBase] of [
-    ["semaineA", lundiSemaineA],
-    ["semaineB", lundiSemaineB]
-  ] as [string, Date][]) {
-
-    for (let i = 0; i < 6; i++) {
-
-      const date = addDays(lundiBase, i);
-      const ymd = toYMD(date);
-
-      const body = `data=${JSON.stringify({
-        dateDebut: ymd,
-        dateFin: ymd,
-        avecTrous: range.avecTrous
-      })}`;
-
-      const fallbackBody = `data=${JSON.stringify({
-        token,
-        dateDebut: ymd,
-        dateFin: ymd,
-        avecTrous: range.avecTrous
-      })}`;
-
-      let jourResponse = null;
-
-      for (const url of dayUrls) {
-
-        const res = await tryEndpoint(
-          url,
-          token,
-          cookieHeader,
-          body,
-          fallbackBody
-        );
-
-        const code = res.chosen.json?.code ?? null;
-
-        if (
-          res.chosen.status >= 200 &&
-          res.chosen.status < 300 &&
-          code !== 520 &&
-          code !== 525 &&
-          code !== 403
-        ) {
-          jourResponse = res.chosen.json?.data ?? [];
-          break;
-        }
-      }
-
-      edt[nomSemaine][jours[i]] = jourResponse ?? [];
-    }
-  }
-
-  // Sonde OK mais toutes les jours en échec (ED intermittent) : même
-  // fallback D1 qu'en cas de sonde invalide — une grille vide serait un
-  // faux « journée libre » pour les clients.
-  const totalCourses = ["semaineA", "semaineB"].reduce((n, w) =>
-    n + Object.values<any>(edt[w] || {}).reduce((m, l) => m + (Array.isArray(l) ? l.length : 0), 0), 0);
-  if (totalCourses === 0) {
-    const snapshot = await timetableSnapshotFromD1(env);
-    if (snapshot) return snapshot;
-  }
-
-  return edt;
+  // One range request also keeps an empty holiday week distinct from an error.
+  const grid = timetable.status === 200 && Number(timetableCode ?? 200) === 200
+    ? timetableGridFromPayload(timetable.json,now) : null;
+  if (grid) return grid;
+  const snapshot = await timetableSnapshotFromD1(env);
+  if (snapshot) return snapshot;
+  throw new Error("Session ÉcoleDirecte indisponible.");
 }

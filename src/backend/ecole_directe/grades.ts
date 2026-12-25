@@ -14,16 +14,23 @@ export function formatEDGrades(notesJson) {
     examen_blanc: {},
     annee: {}
   };
-  const periodeMap = {
+  const periodeMap = Object.assign(Object.create(null), {
     A001: "trimestre1",
     A002: "trimestre2",
     A003: "trimestre3",
     A002X001: "examen_blanc",
     A999Z: "annee"
-  };
+  });
   const allNotes = notesJson?.data?.notes ?? [];
   const allPeriodes = notesJson?.data?.periodes ?? [];
-  for (const note of allNotes) {
+  // ED also uses establishment-specific semester and mock-exam codes.
+  const terms = allPeriodes.filter(p => p?.codePeriode && !p.examenBlanc && p.codePeriode !== "A999Z")
+    .sort((a,b) => String(a.dateDebut).localeCompare(String(b.dateDebut)));
+  terms.slice(0,3).forEach((term,i) => { periodeMap[term.codePeriode] ??= "trimestre" + (i+1); });
+  for (const term of allPeriodes) if (term?.examenBlanc) periodeMap[term.codePeriode] = "examen_blanc";
+  const validNotes = allNotes.filter(note => typeof note?.libelleMatiere === "string" && note.libelleMatiere.trim()
+    && !(note.libelleMatiere in Object.prototype));
+  for (const note of validNotes) {
     const trimestre = periodeMap[note.codePeriode];
     if (!trimestre) continue;
     const matiere = note.libelleMatiere;
@@ -43,12 +50,12 @@ export function formatEDGrades(notesJson) {
       dateSaisie: note.dateSaisie
     });
   }
-  for (const note of allNotes) {
-    if (note.codePeriode !== "A002X001") continue;
+  for (const note of validNotes) {
+    if (periodeMap[note.codePeriode] !== "examen_blanc") continue;
     const dateNote = new Date(note.date);
     let targetTrimestre = null;
     for (const periode of allPeriodes) {
-      if (periode.examenBlanc) continue;
+      if (periode.examenBlanc || periode.codePeriode === "A999Z") continue;
       const debut = new Date(periode.dateDebut);
       const fin = new Date(periode.dateFin);
       if (dateNote >= debut && dateNote <= fin) {
@@ -76,12 +83,13 @@ export function formatEDGrades(notesJson) {
     });
   }
   for (const periode of allPeriodes) {
-    if (periode.examenBlanc) continue;
+    if (periode.examenBlanc || periode.codePeriode === "A999Z") continue;
     const debut = new Date(periode.dateDebut);
     const fin = new Date(periode.dateFin);
     const now = new Date();
     const dateActuel = new Date(now.getFullYear(), now.getMonth(), now.getDate());
     if (dateActuel >= debut && dateActuel <= fin) {
+      filtered_note.currentPeriod = periodeMap[periode.codePeriode];
       filtered_note.trimestre = periode;
       filtered_note.trimetre = periode; // Legacy clients
       break;
@@ -176,10 +184,10 @@ export async function EDgrades(env, informations, filter) {
   }
   const source = informations?.resp ?? informations?.json ?? informations ?? {};
   const login = source?.originalLogin ?? source;
-  const token = source?.token ?? login?.token ?? null;
-  const eleveId = source?.eleveId ?? login?.data?.accounts?.[0]?.id ?? null;
-  const cookieHeader = normalizeCookieHeader(source?.cookies ?? informations?.cookies);
-  const gtk = extractGtk(source?.cookies ?? informations?.cookies);
+  const token = informations?.token ?? source?.token ?? login?.token ?? null;
+  const eleveId = informations?.eleveId ?? source?.eleveId ?? login?.data?.accounts?.[0]?.id ?? null;
+  const cookieHeader = normalizeCookieHeader(informations?.cookies ?? source?.cookies);
+  const gtk = extractGtk(informations?.cookies ?? source?.cookies);
   if (!token || !eleveId) {
     return {
       ok: false,
@@ -205,6 +213,12 @@ export async function EDgrades(env, informations, filter) {
     notesPrimary,
     notesFallback
   );
+  if (filter === true) {
+    const notes = notesAttempt.chosen;
+    if (notes.status !== 200 || Number(notes.json?.code ?? 200) !== 200 || !Array.isArray(notes.json?.data?.notes))
+      throw new Error("Réponse notes invalide.");
+    return formatEDGrades(notes.json);
+  }
   const timelineAttempt = await tryEndpoint(
     timelineUrl,
     token,
@@ -218,47 +232,40 @@ export async function EDgrades(env, informations, filter) {
   const timelineCode = timeline.json?.code ?? null;
   const invalid = notesCode === 520 || timelineCode === 520;
   const expired = notesCode === 525 || timelineCode === 525;
-  if (filter !== true) {
-    return {
-      ok: !invalid && !expired && notes.status >= 200 && notes.status < 300 && timeline.status >= 200 && timeline.status < 300,
-      eleveId,
-      token,
-      gtk,
-      cookieHeader,
-      session: {
-        invalid,
-        expired,
-        notesCode,
-        timelineCode,
-      },
-      notes: {
-        status: notes.status,
-        raw: notes.raw,
-        json: notes.json,
-      },
-      timeline: {
-        status: timeline.status,
-        raw: timeline.raw,
-        json: timeline.json,
-      },
-      debug: {
-        notesAlternate: notesAttempt.alternate,
-        timelineAlternate: timelineAttempt.alternate,
-      },
-      originalLogin: login ?? null,
-    };
-  }
-  // Filter and organize the response
-  if (!notes.json?.data?.notes) {
-    throw new Error(`Réponse notes invalide: ${notes.raw?.slice(0, 200) ?? "vide"}`);
-  }
-  return formatEDGrades(notes.json)
+  return {
+    ok: !invalid && !expired && notes.status >= 200 && notes.status < 300 && timeline.status >= 200 && timeline.status < 300,
+    eleveId,
+    token,
+    gtk,
+    cookieHeader,
+    session: {
+      invalid,
+      expired,
+      notesCode,
+      timelineCode,
+    },
+    notes: {
+      status: notes.status,
+      raw: notes.raw,
+      json: notes.json,
+    },
+    timeline: {
+      status: timeline.status,
+      raw: timeline.raw,
+      json: timeline.json,
+    },
+    debug: {
+      notesAlternate: notesAttempt.alternate,
+      timelineAlternate: timelineAttempt.alternate,
+    },
+    originalLogin: login ?? null,
+  };
 }
 
 export async function EDaverages(filtered_note) {
   const result = {};
   for (const [trimestre, matieres] of Object.entries(filtered_note)) {
-    if (!matieres || ["trimetre", "trimestre"].includes(trimestre)) continue;
+    if (!matieres || !["trimestre1","trimestre2","trimestre3","examen_blanc","annee"].includes(trimestre)) continue;
     let totalGeneral = 0;
     let coefGeneral = 0;
     result[trimestre] = {

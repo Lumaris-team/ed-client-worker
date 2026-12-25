@@ -2,10 +2,10 @@ import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
 import { edLogin, EDinformations, triggerEdRefresh } from "./informations.js";
 import { saveEdSession } from "./session_d1.js";
-import { EDtimetable } from "./timetable.js";
-import { EDhomeworks } from "./homeworks.js";
-import { EDgrades, EDaverages } from "./grades.js";
-import { EDsubjects } from "./subjects.js";
+import { EDtimetable, timetableGridFromPayload } from "./timetable.js";
+import { EDhomeworks, enrichHomeworkPayload } from "./homeworks.js";
+import { EDgrades, EDaverages, formatEDGrades } from "./grades.js";
+import { subjectsFromFeeds } from "./subjects.js";
 import { EDsyncImported } from "./sync.js";
 
 // Session warmth status for clients: lets the app know whether the worker
@@ -53,7 +53,8 @@ export async function EDimportSession(env, body) {
   }
 
   const json = (body?.json && typeof body.json === "object") ? body.json : null;
-  const eleveId = body?.eleveId ?? null;
+  const eleveId = body?.eleveId ?? json?.data?.accounts?.[0]?.id ?? null;
+  if (!Number.isSafeInteger(Number(eleveId)) || Number(eleveId) <= 0) throw new Error("Élève invalide.");
 
   const session: any = {
     token,
@@ -241,30 +242,33 @@ export async function EDloginCredentials(env, body, ctx = null) {
 export async function EDimportFull(env, body, ctx) {
   const imported = await EDimportSession(env, body);
 
-  // Collect formatted payloads through the normal pipeline. With a warm
-  // session these are cache hits; if ED also blocks data endpoints from the
-  // worker egress they come back as per-key errors and the caller still has
-  // the raw payloads it fetched itself.
-  const info: any = await EDinformations(env, false).catch((e) => ({ error: e?.message }));
-  const data: any = { info };
+  // Prefer the device's completed fetches. A second request from the
+  // Worker may be blocked or cover only today instead of the full fortnight.
+  const data: any = {};
   const errors: any = {};
-  const collect = async (key, fn) => {
-    try { data[key] = await fn(); }
-    catch (e) { data[key] = { error: e?.message }; errors[key] = e?.message; }
-    if (data[key]?.error) errors[key] = data[key].error;
-  };
-  if (!info?.error) {
-    await collect("timetable", () => EDtimetable(env, info, false));
-    await collect("homeworks", () => EDhomeworks(env, info, false));
-    await collect("grades", () => EDgrades(env, info, false));
-    if (!data.grades?.error) {
-      try { data.averages = EDaverages(data.grades); }
-      catch (e) { data.averages = { error: e?.message }; }
-    }
-    await collect("subjects", () => EDsubjects(env, info));
-  } else {
-    errors.info = info.error;
+  const payloads = body?.payloads ?? {};
+  const notes = payloads.grades?.notes ?? payloads.grades;
+  if (Number(notes?.code ?? 200) === 200 && Array.isArray(notes?.data?.notes))
+    data.grades = formatEDGrades(notes);
+  if (Number(payloads.homeworks?.code ?? 200) === 200 && payloads.homeworks?.data)
+    data.homeworks = enrichHomeworkPayload(payloads.homeworks);
+  data.timetable = timetableGridFromPayload(payloads.timetable);
+  if (!data.grades || !data.homeworks || !data.timetable) {
+    const info = await EDinformations(env, false);
+    const collect = async (key, fn) => {
+      if (data[key]) return;
+      try { data[key] = await fn(); }
+      catch { errors[key] = "indisponible"; }
+      if (data[key]?.error) errors[key] = "indisponible";
+    };
+    await Promise.all([
+      collect("timetable", () => EDtimetable(env,info,true)),
+      collect("grades", () => EDgrades(env,info,true)),
+      collect("homeworks", () => EDhomeworks(env,info,true)),
+    ]);
   }
+  data.subjects = subjectsFromFeeds(data);
+  if (data.grades && !data.grades.error) data.averages = await EDaverages(data.grades);
 
   // Les payloads bruts envoyés par le client (iOS / script console — ED
   // bloque l'egress worker) alimentent directement les miroirs D1 : notes,
@@ -280,8 +284,8 @@ export async function EDimportFull(env, body, ctx) {
       syncResult = await EDsyncImported(env, body.payloads,
         ctx?.waitUntil ? (p) => ctx.waitUntil(p) : null);
     } catch (e) {
-      syncResult = { error: e?.message };
-      errors.sync = e?.message;
+      syncResult = { error:"Synchronisation incomplète." };
+      errors.sync = "indisponible";
     }
   }
 

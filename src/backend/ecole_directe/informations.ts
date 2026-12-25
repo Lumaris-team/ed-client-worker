@@ -237,7 +237,8 @@ export async function EDinformations(env, new_token) {
     (Math.floor(Date.now() / 60000) - await getCacheValue("edTokenTime")) < 29 &&
     new_token !== true
   ) {
-    return await getCacheValue("edToken")
+    const cached = await getCacheValue("edToken");
+    if (cached?.token) return cached;
   };
 
   // Session froide : la Cache API est par point de présence — le cron
@@ -371,7 +372,7 @@ export async function EDinformations(env, new_token) {
         await setCacheValue("edQcmPending", null);
         return session;
       } catch (e) {
-        console.log(`Auto QCM failed (${e.message}), falling back to manual QCM`);
+        console.warn("Manual QCM required");
         // La réponse mémorisée a été rejetée par ED : on mémorise quand même
         // ce QCM comme dernier recours et on relaie au client.
         lastChallenge = { ...effectivePending, propositions };

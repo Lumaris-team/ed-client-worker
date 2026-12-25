@@ -1,7 +1,7 @@
 import { EDinformations, EDanswerQCM } from "./informations.js";
 import { EDgrades, EDaverages, EDnewgrades } from "./grades.js"
 import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
-import { EDtimetable } from "./timetable.js"
+import { EDtimetable, timetableSnapshotFromD1 } from "./timetable.js"
 import { EDsubjects, EDsubjectsFromMirrors } from "./subjects.js"
 import { EDsessionStatus, EDimportSession, EDimportGtk, EDimportFull, EDloginCredentials } from "./session.js"
 import { EDhomeworksMaybeMirror, EDgradesMaybeMirror, EDaveragesMaybeMirror, EDnewgradesMaybeMirror } from "./mirrors.js"
@@ -20,7 +20,7 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
     // endpoints depuis l'egress bloqué pour rien.
     if (ctx?.waitUntil && result && typeof result === "object" && !result.error && !result.qcm_required && !result.payloads_sync) {
       ctx.waitUntil(
-        EDsync(env).catch((e) => console.error("ED post-session sync failed:", e?.message || e))
+        EDsync(env).catch((e) => console.error("ED post-session sync failed"))
       );
     }
     return result;
@@ -77,7 +77,20 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
     return await withSync(EDimportFull(env, body, ctx))
   }
 
-  const informations: any = await EDinformations(env, false)
+  let informations: any;
+  try { informations = await EDinformations(env, false); }
+  catch (error) {
+    if (method !== "GET") throw error;
+    const offline = async () => { throw error; };
+    let cached;
+    if (subpath === "subjects") cached = await EDsubjectsFromMirrors(env);
+    if (subpath === "timetable" && filter) cached = await timetableSnapshotFromD1(env);
+    if (subpath === "grades") cached = await EDgradesMaybeMirror(env,null,filter,offline);
+    if (subpath === "averages") cached = await EDaveragesMaybeMirror(env,null,offline);
+    if (subpath === "homeworks") cached = await EDhomeworksMaybeMirror(env,null,filter,offline);
+    if (cached && !cached.error) return {...cached,_mirror:true};
+    throw error;
+  }
   if (informations?.qcm_required) {
     return informations
   }
@@ -89,7 +102,7 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
   }
   if (subpath.startsWith("files/list/") && method === "GET") {
     const seg = subpath.slice("files/list/".length).split("/");
-    const scope = seg[0]; // "E" or "W:{workspaceId}"
+    const scope = decodeURIComponent(seg[0]); // "E" or "W:{workspaceId}"
     const idfolder = seg[1] ? decodeURIComponent(seg[1]) : "";
     return await EDcloudList(env, informations, scope, idfolder)
   }
@@ -135,8 +148,8 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
   } else if (
     subpath === "homeworks" && 
     method === "POST" && 
-    /^\d{5}$/.test(body?.id) &&
-    ["true", "false"].includes(body?.done)
+    /^[1-9]\d*$/.test(body?.id) && Number.isSafeInteger(Number(body?.id)) &&
+    ["true", "false", true, false].includes(body?.done)
   ) {
     return await EDhomeworksDone (env, informations, body?.id, body?.done)
   
@@ -154,7 +167,7 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
     // ED bloque l'egress worker → le live remonte souvent une liste vide.
     // Les miroirs D1 (remplis par les payloads des clients via session/full)
     // prennent alors le relais — c'est eux qui alimentent subjects-sync.
-    if (liveSubjects?.qcm_required || (Array.isArray(liveSubjects?.subjects) && liveSubjects.subjects.length > 0)) {
+    if (liveSubjects.subjects.length > 0) {
       return liveSubjects
     }
     return await EDsubjectsFromMirrors (env)

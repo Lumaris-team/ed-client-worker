@@ -94,7 +94,7 @@ export async function saveEdSession(env, session) {
       new Date().toISOString()
     ).run();
   } catch (e) {
-    console.error("saveEdSession failed:", e?.message || e);
+    console.error("saveEdSession failed");
   }
 }
 
@@ -151,7 +151,7 @@ export async function restoreEdSession(env) {
     }
     return out;
   } catch (e) {
-    console.error("restoreEdSession failed:", e?.message || e);
+    console.error("restoreEdSession failed");
     return out;
   }
 }

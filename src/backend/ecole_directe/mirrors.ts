@@ -76,8 +76,9 @@ export async function EDgradesFromMirrors(env) {
   };
   for (const r of results as any[]) {
     const periode = String(r.periode || "");
-    if (!(periode in out)) continue;
+    if (!Object.hasOwn(out,periode)) continue;
     const matiere = String(r.matiere || "");
+    if (!matiere || matiere in Object.prototype) continue;
     (out[periode][matiere] ||= []).push({
       note: r.note,
       noteSur: r.note_sur,
@@ -139,7 +140,7 @@ const GRADE_PERIODS = ["trimestre1", "trimestre2", "trimestre3", "examen_blanc",
 
 function gradesFeedValid(feed: any): boolean {
   return !!feed && typeof feed === "object" &&
-    GRADE_PERIODS.some((p) => feed[p] && Object.keys(feed[p]).length > 0);
+    GRADE_PERIODS.some((p) => feed[p] && typeof feed[p] === "object");
 }
 
 // Succès grades filter:true → formatEDGrades() {trimestre1:{…}, …} avec au

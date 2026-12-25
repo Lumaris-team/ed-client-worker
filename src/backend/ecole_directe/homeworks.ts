@@ -1,3 +1,4 @@
+import { sessionParts } from "./files.js";
 import { edFetch } from "./net.js";
 import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
@@ -157,10 +158,10 @@ export async function EDhomeworks(env, informations, filter) {
   const source = informations?.resp ?? informations?.json ?? informations ?? {};
   const login = source?.originalLogin ?? source;
   const account = login?.data?.accounts?.[0] ?? source?.data?.accounts?.[0] ?? null;
-  const token = source?.token ?? login?.token ?? account?.token ?? null;
-  const eleveId = source?.eleveId ?? account?.id ?? null;
-  const cookieHeader = normalizeCookieHeader(source?.cookies ?? informations?.cookies);
-  const gtk = extractGtk(source?.cookies ?? informations?.cookies);
+  const token = informations?.token ?? source?.token ?? login?.token ?? account?.token ?? null;
+  const eleveId = informations?.eleveId ?? source?.eleveId ?? account?.id ?? null;
+  const cookieHeader = normalizeCookieHeader(informations?.cookies ?? source?.cookies);
+  const gtk = extractGtk(informations?.cookies ?? source?.cookies);
   if (!token || !eleveId) {
     return {
       ok: false,
@@ -190,9 +191,7 @@ export async function EDhomeworks(env, informations, filter) {
     const valid =
       res.chosen.status >= 200 &&
       res.chosen.status < 300 &&
-      code !== 520 &&
-      code !== 525 &&
-      code !== 403;
+      Number(code ?? 200) === 200 && res.chosen.json?.data != null;
     if (valid) break;
   }
   const homeworks = attempt.chosen;
@@ -200,6 +199,7 @@ export async function EDhomeworks(env, informations, filter) {
   const invalid = homeworksCode === 520;
   const expired = homeworksCode === 525;
   const forbidden = homeworksCode === 403;
+  if (filter === true && (homeworks.status !== 200 || Number(homeworksCode ?? 200) !== 200 || !homeworks.json?.data)) throw new Error("Session ÉcoleDirecte indisponible.");
   const homeworkDetails = {};
   if (
     homeworks.status >= 200 &&
@@ -321,33 +321,34 @@ export async function EDhomeworksDone(env, informations, id, done) {
     if (typeof v === "string") return v.toLowerCase() === "true";
     return false;
   }
-  const source = informations?.resp ?? informations?.json ?? informations ?? {};
-  const account = source?.data?.accounts?.[0] ?? null;
-  const token = source?.token ?? account?.token ?? null;
-  if (!token || !account?.id) {
-    return { ok: false, error: "Missing auth" };
-  }
+  const {token, eleveId, cookieHeader} = sessionParts(informations);
+  if (!token || !eleveId) throw new Error("Session ÉcoleDirecte expirée.");
   const isDone = toBool(done);
   const idNum = Number(id);
   const body = {
     idDevoirsEffectues: isDone ? [idNum] : [],
     idDevoirsNonEffectues: isDone ? [] : [idNum],
   };
-  const url = `https://api.ecoledirecte.com/v3/Eleves/${account.id}/cahierdetexte.awp?verbe=put`;
+  const url = `https://api.ecoledirecte.com/v3/Eleves/${eleveId}/cahierdetexte.awp?verbe=put`;
   const res = await edFetch(env, url, {
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
       "User-Agent": ED_USER_AGENT,
       "X-Token": token,
+      ...(cookieHeader ? { Cookie: cookieHeader } : {}),
       "X-Version": ED_VERSION,
     },
     body: `data=${JSON.stringify(body)}`
   });
-  const raw = await res.text();
-  return {
-    ok: res.ok,
-    raw,
-    sent: body,
-  };
+  const result: any = await res.json().catch(() => null);
+  if (!res.ok || Number(result?.code) !== 200) {
+    if ([401,403,520,525].includes(Number(result?.code ?? res.status))) throw new Error("Session expirée");
+    throw new Error("Mise à jour refusée.");
+  }
+  if (env.SCHOOL_DATA) {
+    await env.SCHOOL_DATA.prepare("UPDATE homeworks SET done = ? WHERE id_devoir = ?")
+      .bind(isDone ? 1 : 0, String(idNum)).run().catch(() => {});
+  }
+  return { ok:true, done:isDone };
 }
