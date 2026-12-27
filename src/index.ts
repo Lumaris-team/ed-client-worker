@@ -2,6 +2,7 @@ import { EDfunction } from "./backend/ecole_directe/index.js";
 import { EDinformations } from "./backend/ecole_directe/informations.js";
 import { EDfileDownload } from "./backend/ecole_directe/files.js";
 import { EDsync } from "./backend/ecole_directe/sync.js";
+import { logInfo, logWarn, logError, errMsg, job } from "./log.js";
 
 // ed-client-worker — internal ÉcoleDirecte API.
 //
@@ -27,10 +28,8 @@ import { EDsync } from "./backend/ecole_directe/sync.js";
 
 const JSON_HEADERS = { "Content-Type": "application/json", "Cache-Control":"no-store" };
 
-export default {
-  async fetch(request, env, ctx) {
+async function handle(request, env, ctx) {
     const url = new URL(request.url);
-    if (url.origin !== "https://ed.internal") return new Response(null, {status:404});
     const method = request.method;
 
     let body = null;
@@ -47,8 +46,9 @@ export default {
       }
     }
 
+    let subpath = "";
     try {
-      const subpath = url.pathname.replace(/^\/+/, "");
+      subpath = url.pathname.replace(/^\/+/, "");
       // ED cloud file download streams raw bytes — it must bypass the JSON
       // wrapper, so it is intercepted before EDfunction.
       if (subpath.startsWith("files/download/") && method === "GET") {
@@ -62,7 +62,6 @@ export default {
       const result = await EDfunction(env, subpath, method, request.headers, body, ctx);
       return new Response(JSON.stringify(result), { headers: JSON_HEADERS });
     } catch (e) {
-      console.error("School data request failed");
       const message = e?.message || "ED error";
       // Session-cold marker: the client (e.g. iOS native login) can detect
       // this and provide a session obtained from a non-blocked IP. Covers the
@@ -70,10 +69,27 @@ export default {
       // 2FA errors — so the caller always gets the last D1 snapshot in
       // parallel instead of a bare error.
       const sessionCold = /GTK|relais|HTTP 40[13]|login|token|QCM|2FA|Session|identifiant|motdepasse|auth/i.test(message);
+      logWarn("ed.request.error", { subpath, sessionCold, error: message });
       return new Response(JSON.stringify({ error: "ÉcoleDirecte indisponible.", ed_session_cold: sessionCold }), {
         status: sessionCold ? 409 : 502,
         headers: JSON_HEADERS,
       });
+    }
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.origin !== "https://ed.internal") return new Response(null, {status:404});
+    const t0 = Date.now();
+    const path = url.pathname.replace(/^\/+/, "");
+    try {
+      const res = await handle(request, env, ctx);
+      logInfo("http.request", { method: request.method, path, status: res.status, ms: Date.now() - t0 });
+      return res;
+    } catch (e) {
+      logError("http.request.failed", { method: request.method, path, error: errMsg(e), ms: Date.now() - t0 });
+      return new Response(JSON.stringify({ error: "service_unavailable" }), { status: 500, headers: JSON_HEADERS });
     }
   },
 
@@ -82,14 +98,18 @@ export default {
   // and pushes iOS notifications on new grades / cancelled courses.
   async scheduled(event, env, ctx) {
     ctx.waitUntil(
-      (async () => {
-        try {
-          const result = await EDsync(env, { force: true });
-          console.log("School sync finished");
-        } catch (e) {
-          console.error("School sync failed");
-        }
-      })()
+      job("edsync", () => EDsync(env, { force: true }))
+        .then((result) => logInfo("edsync.finished", { result: summarize(result) }))
+        .catch((e) => logError("edsync.failed", { error: errMsg(e) }))
     );
   },
 };
+
+function summarize(result) {
+  if (!result || typeof result !== "object") return result ?? null;
+  const out = {};
+  for (const [k, v] of Object.entries(result)) {
+    out[k] = typeof v === "number" || typeof v === "boolean" || typeof v === "string" ? v : Array.isArray(v) ? v.length : "obj";
+  }
+  return out;
+}

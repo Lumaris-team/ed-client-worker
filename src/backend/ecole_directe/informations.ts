@@ -3,6 +3,7 @@ import { setCacheValue } from "../cache/set.js";
 import { getCacheValue } from "../cache/get.js";
 import { EDsync } from "./sync.js";
 import { saveEdSession, restoreEdSession, getEdDeviceUUID } from "./session_d1.js";
+import { logWarn, errMsg } from "../../log.js";
 
 const ED_USER_AGENT = "EDMOBILE";
 
@@ -372,7 +373,7 @@ export async function EDinformations(env, new_token) {
         await setCacheValue("edQcmPending", null);
         return session;
       } catch (e) {
-        console.warn("Manual QCM required");
+        logWarn("ed.qcm.manual_required", { error: errMsg(e) });
         // La réponse mémorisée a été rejetée par ED : on mémorise quand même
         // ce QCM comme dernier recours et on relaie au client.
         lastChallenge = { ...effectivePending, propositions };

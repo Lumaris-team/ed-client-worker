@@ -1,5 +1,6 @@
 import { getCacheValue } from "../cache/get.js";
 import { setCacheValue } from "../cache/set.js";
+import { logWarn, errMsg } from "../../log.js";
 
 // Persistance D1 de la session ÉcoleDirecte (gtk + cookies + token).
 //
@@ -94,7 +95,7 @@ export async function saveEdSession(env, session) {
       new Date().toISOString()
     ).run();
   } catch (e) {
-    console.error("saveEdSession failed");
+    logWarn("ed.session.save_failed", { error: errMsg(e) });
   }
 }
 
@@ -151,7 +152,7 @@ export async function restoreEdSession(env) {
     }
     return out;
   } catch (e) {
-    console.error("restoreEdSession failed");
+    logWarn("ed.session.restore_failed", { error: errMsg(e) });
     return out;
   }
 }

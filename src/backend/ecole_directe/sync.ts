@@ -23,12 +23,15 @@ import { EDinformations } from "./informations.js";
 import { EDgrades, formatEDGrades } from "./grades.js";
 import { EDhomeworks, enrichHomeworkPayload } from "./homeworks.js";
 import { EDtimetable, timetableGridFromPayload } from "./timetable.js";
+import { logWarn, logError, errMsg } from "../../log.js";
 
-const PERIODS = ["trimestre1", "trimestre2", "trimestre3", "examen_blanc", "annee"];
+const PERIODS = ["trimestre1", "trimestre2", "trimestre3", "semestre1", "semestre2", "examen_blanc", "annee"];
 const PERIOD_LABELS: Record<string, string> = {
   trimestre1: "Trimestre 1",
   trimestre2: "Trimestre 2",
   trimestre3: "Trimestre 3",
+  semestre1: "Semestre 1",
+  semestre2: "Semestre 2",
   examen_blanc: "Examen blanc",
   annee: "Année",
 };
@@ -298,6 +301,15 @@ async function notify(env, payload: { title: string; body: string; click?: strin
 
 async function syncGrades(db, grades): Promise<{ checked: number; inserted: number; fresh: any[]; seeding: boolean }> {
   await ensureMarksTable(db);
+  // Purge rows whose period key the current scheme no longer emits (e.g.
+  // trimestre* stored before the school switched to semesters).
+  const validPeriods = Object.keys(grades || {}).filter((k) =>
+    /^(?:trimestre|semestre)\d+$|^examen_blanc$|^annee$/.test(k));
+  if (validPeriods.length) {
+    const ph = validPeriods.map(() => "?").join(",");
+    await db.prepare(`DELETE FROM ed_marks WHERE source = 'ed' AND periode NOT IN (${ph})`)
+      .bind(...validPeriods).run();
+  }
   const flat = flattenGrades(grades);
   if (flat.length === 0) return { checked: 0, inserted: 0, fresh: [], seeding: false };
 
@@ -564,7 +576,7 @@ async function createTasksForHomeworks(env, db): Promise<any> {
         } else skipped++;
       } catch (e: any) {
         failed++;
-        console.error("EDsync task creation failed for devoir");
+        logWarn("edsync.task.create_failed", { devoir: hwId, error: errMsg(e) });
       }
     }
     return { pending: pending.length, created, skipped, failed };
@@ -685,7 +697,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
         ).bind(hwId).run().catch(() => {});
       } catch (e: any) {
         failed++;
-        console.error("EDsync task update failed for devoir");
+        logWarn("edsync.task.update_failed", { devoir: hwId, error: errMsg(e) });
       }
     }
     return { pending: pending.length, updated, flagged, no_task: noTask, failed };
@@ -751,7 +763,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
   const { grades, homeworks, timetable } = feeds;
 
   // 3a. Grades → ed_marks + notification payload.
-  if (grades && typeof grades === "object" && !grades.error && (grades.trimestre1 || grades.trimestre2 || grades.trimestre3 || grades.annee || grades.examen_blanc)) {
+  if (grades && typeof grades === "object" && !grades.error && (grades.trimestre1 || grades.trimestre2 || grades.trimestre3 || grades.semestre1 || grades.semestre2 || grades.annee || grades.examen_blanc)) {
     try {
       const g = await syncGrades(db, grades);
       result.grades = { checked: g.checked, inserted: g.inserted };
@@ -969,7 +981,7 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   };
 
   if (waitUntil) {
-    waitUntil(finish().catch((e) => console.error("EDsyncImported finish failed")));
+    waitUntil(finish().catch((e) => logError("edsync.imported_finish.failed", { error: errMsg(e) })));
     result.deferred = true;
     return result;
   }

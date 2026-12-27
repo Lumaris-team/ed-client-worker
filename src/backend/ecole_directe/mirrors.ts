@@ -70,16 +70,15 @@ export async function EDgradesFromMirrors(env) {
   ).all();
   if (!results?.length) return null;
 
-  const out: any = {
-    trimestre1: {}, trimestre2: {}, trimestre3: {},
-    examen_blanc: {}, annee: {},
-  };
+  // Clés créées à la demande : seule la série réellement stockée apparaît
+  // (trimestre1-3 ou semestre1-2), ce qui laisse le schéma déductible.
+  const out: any = {};
   for (const r of results as any[]) {
     const periode = String(r.periode || "");
-    if (!Object.hasOwn(out,periode)) continue;
+    if (!GRADE_PERIODS.includes(periode)) continue;
     const matiere = String(r.matiere || "");
     if (!matiere || matiere in Object.prototype) continue;
-    (out[periode][matiere] ||= []).push({
+    ((out[periode] ||= {})[matiere] ||= []).push({
       note: r.note,
       noteSur: r.note_sur,
       coefficient: r.coefficient,
@@ -136,7 +135,7 @@ export async function EDhomeworksMaybeMirror(env, informations, filter, liveFn) 
   return res ?? { ok: false, error: "homeworks indisponible (live + miroir vides)" };
 }
 
-const GRADE_PERIODS = ["trimestre1", "trimestre2", "trimestre3", "examen_blanc", "annee"];
+const GRADE_PERIODS = ["trimestre1", "trimestre2", "trimestre3", "semestre1", "semestre2", "examen_blanc", "annee"];
 
 function gradesFeedValid(feed: any): boolean {
   return !!feed && typeof feed === "object" &&

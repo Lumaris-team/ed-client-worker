@@ -7,32 +7,33 @@ import { getCacheValue } from "../cache/get.js";
 // and EDsyncImported (client-provided payloads) so both produce the exact
 // same shape for the D1 mirrors.
 export function formatEDGrades(notesJson) {
-  const filtered_note: any = {
-    trimestre1: {},
-    trimestre2: {},
-    trimestre3: {},
-    examen_blanc: {},
-    annee: {}
-  };
-  const periodeMap = Object.assign(Object.create(null), {
-    A001: "trimestre1",
-    A002: "trimestre2",
-    A003: "trimestre3",
-    A002X001: "examen_blanc",
-    A999Z: "annee"
-  });
   const allNotes = notesJson?.data?.notes ?? [];
   const allPeriodes = notesJson?.data?.periodes ?? [];
   // ED also uses establishment-specific semester and mock-exam codes.
   const terms = allPeriodes.filter(p => p?.codePeriode && !p.examenBlanc && p.codePeriode !== "A999Z")
     .sort((a,b) => String(a.dateDebut).localeCompare(String(b.dateDebut)));
-  terms.slice(0,3).forEach((term,i) => { periodeMap[term.codePeriode] ??= "trimestre" + (i+1); });
+  // Exactly two school periods → semester scheme; otherwise trimesters.
+  // Keys carry the scheme so every client labels them correctly.
+  const isSemestre = terms.length === 2;
+  const filtered_note: any = isSemestre
+    ? { semestre1: {}, semestre2: {}, examen_blanc: {}, annee: {} }
+    : { trimestre1: {}, trimestre2: {}, trimestre3: {}, examen_blanc: {}, annee: {} };
+  const periodeMap = Object.assign(Object.create(null), {
+    A002X001: "examen_blanc",
+    A999Z: "annee",
+    ...(isSemestre
+      ? { A001: "semestre1", A002: "semestre2" }
+      : { A001: "trimestre1", A002: "trimestre2", A003: "trimestre3" })
+  });
+  terms.slice(0, isSemestre ? 2 : 3).forEach((term,i) => {
+    periodeMap[term.codePeriode] ??= (isSemestre ? "semestre" : "trimestre") + (i+1);
+  });
   for (const term of allPeriodes) if (term?.examenBlanc) periodeMap[term.codePeriode] = "examen_blanc";
   const validNotes = allNotes.filter(note => typeof note?.libelleMatiere === "string" && note.libelleMatiere.trim()
     && !(note.libelleMatiere in Object.prototype));
   for (const note of validNotes) {
     const trimestre = periodeMap[note.codePeriode];
-    if (!trimestre) continue;
+    if (!trimestre || !filtered_note[trimestre]) continue;
     const matiere = note.libelleMatiere;
     if (!filtered_note[trimestre][matiere]) {
       filtered_note[trimestre][matiere] = [];
@@ -95,6 +96,7 @@ export function formatEDGrades(notesJson) {
       break;
     }
   }
+  filtered_note.periodScheme = isSemestre ? "semestre" : "trimestre";
   return filtered_note;
 }
 
@@ -265,7 +267,7 @@ export async function EDgrades(env, informations, filter) {
 export async function EDaverages(filtered_note) {
   const result = {};
   for (const [trimestre, matieres] of Object.entries(filtered_note)) {
-    if (!matieres || !["trimestre1","trimestre2","trimestre3","examen_blanc","annee"].includes(trimestre)) continue;
+    if (!matieres || !/^(?:trimestre|semestre)\d+$|^examen_blanc$|^annee$/.test(trimestre)) continue;
     let totalGeneral = 0;
     let coefGeneral = 0;
     result[trimestre] = {

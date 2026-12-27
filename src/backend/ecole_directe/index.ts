@@ -1,4 +1,5 @@
 import { EDinformations, EDanswerQCM } from "./informations.js";
+import { logError, errMsg } from "../../log.js";
 import { EDgrades, EDaverages, EDnewgrades } from "./grades.js"
 import { EDhomeworks, EDhomeworksDone } from "./homeworks.js"
 import { EDtimetable, timetableSnapshotFromD1 } from "./timetable.js"
@@ -20,7 +21,7 @@ export async function EDfunction (env, subpath, method, headers, body, ctx = nul
     // endpoints depuis l'egress bloqué pour rien.
     if (ctx?.waitUntil && result && typeof result === "object" && !result.error && !result.qcm_required && !result.payloads_sync) {
       ctx.waitUntil(
-        EDsync(env).catch((e) => console.error("ED post-session sync failed"))
+        EDsync(env).catch((e) => logError("edsync.post_session.failed", { error: errMsg(e) }))
       );
     }
     return result;

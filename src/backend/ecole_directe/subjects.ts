@@ -119,7 +119,7 @@ function walk(node, out, map, source, depth = 0) {
   }
 }
 
-const GRADE_PERIODS = ["trimestre1", "trimestre2", "trimestre3", "examen_blanc", "annee"];
+const GRADE_PERIODS = ["trimestre1", "trimestre2", "trimestre3", "semestre1", "semestre2", "examen_blanc", "annee"];
 
 function subjectNamesFromGrades(grades) {
   const names = [];
