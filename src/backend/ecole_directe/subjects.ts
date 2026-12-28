@@ -1,6 +1,3 @@
-import { EDhomeworks } from "./homeworks.js";
-import { EDtimetable } from "./timetable.js";
-import { EDgrades } from "./grades.js";
 import { ensureMirrorTables } from "./sync.js";
 
 // Aggregates every matière ÉcoleDirecte knows about the student:
@@ -134,22 +131,6 @@ function subjectNamesFromGrades(grades) {
   return names;
 }
 
-export async function EDsubjects(env, informations) {
-  const warnings = [];
-  const feeds = await Promise.allSettled([
-    EDhomeworks(env,informations,true),
-    EDtimetable(env,informations,true),
-    EDgrades(env,informations,true)
-  ]);
-  const data:any = {};
-  for (const [index,key] of ["homeworks","timetable","grades"].entries()) {
-    const feed = feeds[index];
-    if (feed.status === "fulfilled" && !feed.value?.error) data[key] = feed.value;
-    else warnings.push(key);
-  }
-  return subjectsFromFeeds(data,warnings);
-}
-
 export function subjectsFromFeeds(data:any,warnings:string[] = []) {
   const out = [];
   const map = new Map();
@@ -192,11 +173,10 @@ function finalizeSubjects(out, map, warnings) {
   };
 }
 
-// EDsubjectsFromMirrors — même agrégation que EDsubjects mais sourcée depuis
-// les miroirs D1 (homeworks.raw, ed_timetable, ed_marks) au lieu d'appeler
-// l'API ÉcoleDirecte. ED bloque l'egress des Workers : tant qu'aucun client
-// n'a synchronisé, la liste est vide ; dès qu'un appareil a poussé ses
-// payloads (session/full), les matières deviennent disponibles — c'est ce
+// EDsubjectsFromMirrors — agrégation sourcée depuis les miroirs D1
+// (ed_homeworks.raw, ed_timetable, ed_marks). Tant qu'aucun appareil n'a
+// synchronisé ses flux, la liste est vide ; après import, les matières sont
+// disponibles — c'est ce
 // qui alimente la réconciliation nocturne subjects-sync de l'updater.
 export async function EDsubjectsFromMirrors(env) {
   const db = env.SCHOOL_DATA;
@@ -211,16 +191,16 @@ export async function EDsubjectsFromMirrors(env) {
     return { ok: false, error: `mirror tables: ${e?.message || e}`, subjects: [], count: 0 };
   }
 
-  // 1) homeworks.raw — JSON du devoir complet : matiere porte les ids ED.
+  // 1) ed_homeworks.raw — JSON du devoir complet : matiere porte les ids ED.
   try {
     const { results } = await db.prepare(
-      "SELECT raw FROM homeworks WHERE deleted = 0 AND raw IS NOT NULL AND raw != ''"
+      "SELECT raw FROM ed_homeworks WHERE deleted = 0 AND raw IS NOT NULL AND raw != ''"
     ).all();
     for (const row of results ?? []) {
-      try { walk(JSON.parse(row.raw), out, map, "homeworks"); } catch { /* raw malformé */ }
+      try { walk(JSON.parse(row.raw), out, map, "ed_homeworks"); } catch { /* raw malformé */ }
     }
   } catch (e: any) {
-    warnings.push(`homeworks: ${e?.message || e}`);
+    warnings.push(`ed_homeworks: ${e?.message || e}`);
   }
 
   // 2) ed_timetable — grille {semaineA/B} ou payload brut cours.

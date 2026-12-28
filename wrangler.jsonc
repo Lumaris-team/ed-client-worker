@@ -9,13 +9,8 @@
   "workers_dev": false,
   "compatibility_flags": ["nodejs_compat"],
 
-  // Cron Triggers — every 30 min: the big SYNC (session warm + school_data
-  // D1 refresh + push notifications on new grades / cancelled courses).
-  "triggers": {
-    "crons": ["*/30 * * * *"]
-  },
-
-  // D1 mirrors refreshed by EDsync — same databases as main-client-worker /
+  // D1 mirrors populated only from filtered imports sent by user devices.
+  // Same databases as main-client-worker /
   // crons-client-worker (real IDs, like main-client-worker's bindings).
   "d1_databases": [
     {
@@ -39,18 +34,6 @@
     {
       "binding": "AI_CLIENT",
       "service": "ai-client-worker"
-    }
-  ],
-
-  // ED egress: ÉcoleDirecte blocks the default Workers fetch IP pool, so all
-  // ED requests go through env.EGRESS (Workers VPC → Cloudflare Gateway),
-  // which leaves via a different egress pool. Requires a Zero Trust org with
-  // the Gateway proxy enabled; edFetch() falls back to global fetch without it.
-  "vpc_networks": [
-    {
-      "binding": "EGRESS",
-      "network_id": "cf1:network",
-      "remote": true
     }
   ],
 

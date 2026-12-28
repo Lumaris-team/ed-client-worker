@@ -1,28 +1,25 @@
-// EDsync — the big SYNC cycle owned by ed-client-worker.
-//
-// Runs every 30 min via the worker's own cron trigger (keeps the ED token
-// warm in the Caches-API session cache) and right after the client pushes a
-// session (session, session/gtk, session/full, session/login).
+// Client-fed ED data sync owned by ed-client-worker.
 //
 // Each run:
-//   1. ensures the session is warm (EDinformations — token stays hot),
-//   2. refreshes the school_data D1 mirrors progressively:
+//   1. accepts only filtered school feeds fetched by the user's device,
+//   2. refreshes the school_data D1 mirrors:
 //        - grades    → ed_marks   (source='ed', is_new on first sight)
-//        - homeworks → homeworks  (signature diff, is_new/deleted flags)
+//        - homeworks → ed_homeworks  (signature diff, is_new/deleted flags)
 //        - timetable → ed_timetable snapshot (single row, cold-session render)
 //   3. pushes an iOS notification through crons-client-worker /run?job=notify
-//      when NEW grades or NEWLY CANCELLED courses appear. The APNs/FCM secrets
-//      stay on the crons worker — only the notification payload transits.
+//      when a client import reveals NEW grades or newly cancelled courses.
+//      The APNs/FCM secrets stay on the crons worker — only the notification
+//      payload transits.
 //
-// Detection stores live in school_data so restarts/crons never re-notify:
+// Detection stores live in school_data so restarts never re-notify:
 //   ed_marks.signature        — grade identity (same as EDnewgrades)
 //   ed_timetable.payload      — previous timetable grid for cancel diffs
-//   homeworks.signature       — homework content hash
+//   ed_homeworks.signature    — homework content hash
 
-import { EDinformations } from "./informations.js";
-import { EDgrades, formatEDGrades } from "./grades.js";
-import { EDhomeworks, enrichHomeworkPayload } from "./homeworks.js";
-import { EDtimetable, timetableGridFromPayload } from "./timetable.js";
+import { sanitizeEdImport } from "./privacy.js";
+import { formatEDGrades } from "./grades.js";
+import { enrichHomeworkPayload } from "./homeworks.js";
+import { timetableGridFromPayload } from "./timetable.js";
 import { logWarn, logError, errMsg } from "../../log.js";
 
 const PERIODS = ["trimestre1", "trimestre2", "trimestre3", "semestre1", "semestre2", "examen_blanc", "annee"];
@@ -36,28 +33,8 @@ const PERIOD_LABELS: Record<string, string> = {
   annee: "Année",
 };
 
-// Throttle trigger-driven runs — the cron fires every 30 min anyway and a
-// client may post several session endpoints in a row.
-const MIN_INTERVAL_MS = 5 * 60 * 1000;
-let lastRunAt = 0;
-
-// Les noms de professeurs ne sont JAMAIS persistés en D1 (vie privée des
-// tiers) — seuls les champs identifiant l'enseignant sont retirés avant
-// stockage. Les signatures/hash restent calculées sur l'objet brut :
-// changer le contenu haché provoquerait une fausse vague de « modifié ».
-const TEACHER_KEY = /^(enseignant|professeur|teacher|formateur|personnel|auteur|author|created_by|id_auteur|id_author)$/i;
-function stripTeacherNames(value: any): any {
-  if (Array.isArray(value)) return value.map(stripTeacherNames);
-  if (value && typeof value === "object") {
-    const out: any = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (TEACHER_KEY.test(k)) continue;
-      out[k] = stripTeacherNames(v);
-    }
-    return out;
-  }
-  return value;
-}
+// Defensive alias used for old mirror rows while they are rewritten.
+const stripTeacherNames = sanitizeEdImport;
 
 // ---------- D1 table ensure ----------
 
@@ -90,9 +67,11 @@ async function ensureMarksTable(db) {
 }
 
 let hwReady = false;
+let legacyHomeworkRowsSanitized = false;
+let legacyTimetableSanitized = false;
 async function ensureHomeworksTable(db) {
   if (hwReady) return;
-  await db.prepare(`CREATE TABLE IF NOT EXISTS homeworks (
+  await db.prepare(`CREATE TABLE IF NOT EXISTS ed_homeworks (
     id_devoir   TEXT PRIMARY KEY,
     date        TEXT,
     signature   TEXT NOT NULL,
@@ -110,11 +89,43 @@ async function ensureHomeworksTable(db) {
     task_change_sig TEXT
   )`).run();
   for (const col of ["content_signature TEXT", "prev_raw TEXT", "task_change_sig TEXT"]) {
-    try { await db.prepare(`ALTER TABLE homeworks ADD COLUMN ${col}`).run(); } catch { /* exists */ }
+    try { await db.prepare(`ALTER TABLE ed_homeworks ADD COLUMN ${col}`).run(); } catch { /* exists */ }
   }
-  await db.prepare("CREATE INDEX IF NOT EXISTS idx_homeworks_deleted ON homeworks(deleted)").run();
-  await db.prepare("CREATE INDEX IF NOT EXISTS idx_homeworks_date ON homeworks(date)").run();
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_ed_homeworks_deleted ON ed_homeworks(deleted)").run();
+  await db.prepare("CREATE INDEX IF NOT EXISTS idx_ed_homeworks_date ON ed_homeworks(date)").run();
   hwReady = true;
+}
+
+async function sanitizeLegacyHomeworks(db) {
+  if (legacyHomeworkRowsSanitized) return;
+  await ensureHomeworksTable(db);
+  const { results = [] } = await db.prepare("SELECT id_devoir, raw, prev_raw FROM ed_homeworks WHERE raw IS NOT NULL OR prev_raw IS NOT NULL").all();
+  const updates = [];
+  for (const row of results as any[]) {
+    let raw = row.raw;
+    let prev = row.prev_raw;
+    try { if (raw) raw = stableStringify(sanitizeEdImport(JSON.parse(raw))); } catch { raw = null; }
+    try { if (prev) prev = stableStringify(sanitizeEdImport(JSON.parse(prev))); } catch { prev = null; }
+    if (raw !== row.raw || prev !== row.prev_raw) {
+      updates.push(db.prepare("UPDATE ed_homeworks SET raw = ?, prev_raw = ? WHERE id_devoir = ?").bind(raw, prev, row.id_devoir));
+    }
+  }
+  for (let i = 0; i < updates.length; i += 100) await db.batch(updates.slice(i, i + 100));
+  legacyHomeworkRowsSanitized = true;
+}
+
+async function sanitizeLegacyTimetable(db) {
+  if (legacyTimetableSanitized) return;
+  const row = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
+  if (row?.payload) {
+    try {
+      const clean = stableStringify(sanitizeEdImport(JSON.parse(row.payload)));
+      if (clean !== row.payload) {
+        await db.prepare("UPDATE ed_timetable SET payload = ? WHERE id = 1").bind(clean).run();
+      }
+    } catch { /* an invalid legacy snapshot is not trusted or rewritten */ }
+  }
+  legacyTimetableSanitized = true;
 }
 
 let ttReady = false;
@@ -134,6 +145,8 @@ export async function ensureMirrorTables(db) {
   await ensureMarksTable(db);
   await ensureHomeworksTable(db);
   await ensureTimetableTable(db);
+  await sanitizeLegacyHomeworks(db);
+  await sanitizeLegacyTimetable(db);
 }
 
 // ---------- helpers ----------
@@ -301,6 +314,7 @@ async function notify(env, payload: { title: string; body: string; click?: strin
 
 async function syncGrades(db, grades): Promise<{ checked: number; inserted: number; fresh: any[]; seeding: boolean }> {
   await ensureMarksTable(db);
+  await db.prepare("UPDATE ed_marks SET is_new = 0 WHERE source = 'ed' AND is_new = 1").run();
   // Purge rows whose period key the current scheme no longer emits (e.g.
   // trimestre* stored before the school switched to semesters).
   const validPeriods = Object.keys(grades || {}).filter((k) =>
@@ -349,11 +363,11 @@ async function syncGrades(db, grades): Promise<{ checked: number; inserted: numb
 }
 
 async function syncHomeworks(db, payload): Promise<Record<string, any>> {
-  await ensureHomeworksTable(db);
+  await sanitizeLegacyHomeworks(db);
   const seen = flattenHomeworks(payload);
   if (seen.size === 0) return { skipped_empty: 1 };
 
-  const { results: existingRows } = await db.prepare("SELECT * FROM homeworks").all();
+  const { results: existingRows } = await db.prepare("SELECT * FROM ed_homeworks").all();
   const existing = new Map<string, any>((existingRows || []).map((r: any) => [String(r.id_devoir), r]));
 
   const now = new Date().toISOString();
@@ -365,25 +379,26 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
   const changed: { id: string; kind: string; date: string | null; fields: any }[] = [];
 
   for (const [id, { devoir, date }] of seen) {
-    const signature = await sha256Hex(stableStringify(devoir ?? {}));
-    const contentSig = await sha256Hex(stableStringify(stripDoneFlags(devoir ?? {})));
-    const fields = extractHomeworkFields(devoir);
+    const cleanDevoir = sanitizeEdImport(devoir ?? {});
+    const signature = await sha256Hex(stableStringify(cleanDevoir));
+    const contentSig = await sha256Hex(stableStringify(stripDoneFlags(cleanDevoir)));
+    const fields = extractHomeworkFields(cleanDevoir);
     // Le JSON brut persisté est assaini (pas de nom de professeur en D1) ;
     // les signatures restent calculées sur l'objet complet pour ne pas
     // invalider le diff existant.
-    const rawJson = stableStringify(stripTeacherNames(devoir ?? {}));
+    const rawJson = stableStringify(cleanDevoir);
     const row = existing.get(id);
 
     if (!row) {
       statements.push(db.prepare(
-        `INSERT INTO homeworks
+        `INSERT INTO ed_homeworks
            (id_devoir, date, signature, content_signature, title, subject, done, is_new, deleted,
             first_seen, last_seen, last_changed, raw, task_change_sig)
          VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`
       ).bind(id, date ?? null, signature, contentSig, fields.title, fields.subject,
              fields.done, now, now, now, rawJson, contentSig));
       stats.inserted++;
-      fresh.push({ id, date: date ?? null, fields, devoir });
+      fresh.push({ id, date: date ?? null, fields, devoir: cleanDevoir });
       continue;
     }
 
@@ -405,7 +420,7 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
         ? stableStringify(stripTeacherNames(safeJsonParse(row.raw) ?? {}))
         : (row.prev_raw ?? null);
       statements.push(db.prepare(
-        `UPDATE homeworks SET
+        `UPDATE ed_homeworks SET
            date = ?, signature = ?, content_signature = ?, prev_raw = ?,
            title = ?, subject = ?, done = ?,
            is_new = 1, deleted = 0, last_seen = ?, last_changed = ?, raw = ?,
@@ -420,7 +435,7 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
       }
     } else {
       statements.push(db.prepare(
-        "UPDATE homeworks SET last_seen = ?, content_signature = COALESCE(content_signature, ?), task_change_sig = COALESCE(task_change_sig, ?) WHERE id_devoir = ?"
+        "UPDATE ed_homeworks SET last_seen = ?, content_signature = COALESCE(content_signature, ?), task_change_sig = COALESCE(task_change_sig, ?) WHERE id_devoir = ?"
       ).bind(now, contentSig, contentSig, id));
       stats.unchanged++;
     }
@@ -429,7 +444,7 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
   for (const [id, row] of existing) {
     if (!seen.has(id) && Number(row.deleted) !== 1) {
       statements.push(db.prepare(
-        "UPDATE homeworks SET is_new = 1, deleted = 1, last_changed = ?, task_change_sig = '' WHERE id_devoir = ?"
+        "UPDATE ed_homeworks SET is_new = 1, deleted = 1, last_changed = ?, task_change_sig = '' WHERE id_devoir = ?"
       ).bind(now, id));
       stats.deleted++;
       changed.push({
@@ -546,7 +561,7 @@ async function createTasksForHomeworks(env, db): Promise<any> {
   if (!tdb) return { skipped: "TIMETABLE binding missing" };
   try {
     const { results: pending } = await db.prepare(
-      "SELECT id_devoir, date, title, subject, raw, content_signature FROM homeworks WHERE is_new = 1 AND deleted = 0 ORDER BY date LIMIT 60"
+      "SELECT id_devoir, date, title, subject, raw, content_signature FROM ed_homeworks WHERE is_new = 1 AND deleted = 0 ORDER BY date LIMIT 60"
     ).all();
     if (!pending?.length) return { pending: 0 };
 
@@ -571,7 +586,7 @@ async function createTasksForHomeworks(env, db): Promise<any> {
           // Fresh task already reflects the latest devoir — mark the change
           // as pushed so the update drain doesn't rewrite it needlessly.
           await db.prepare(
-            "UPDATE homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
+            "UPDATE ed_homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
           ).bind(hwId).run().catch(() => {});
         } else skipped++;
       } catch (e: any) {
@@ -667,7 +682,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
   try {
     const { results: pending } = await db.prepare(
       `SELECT id_devoir, date, title, subject, raw, prev_raw, deleted, content_signature
-       FROM homeworks
+       FROM ed_homeworks
        WHERE task_change_sig IS NOT NULL AND task_change_sig != content_signature
        ORDER BY last_changed LIMIT 60`
     ).all();
@@ -684,7 +699,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
         if (!task) {
           noTask++;
           await db.prepare(
-            "UPDATE homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
+            "UPDATE ed_homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
           ).bind(hwId).run().catch(() => {});
           continue;
         }
@@ -693,7 +708,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
         else if (outcome === "flagged") flagged++;
         else failed++;
         await db.prepare(
-          "UPDATE homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
+          "UPDATE ed_homeworks SET task_change_sig = content_signature WHERE id_devoir = ?"
         ).bind(hwId).run().catch(() => {});
       } catch (e: any) {
         failed++;
@@ -715,7 +730,7 @@ async function syncTimetable(db, tt): Promise<{ stored: boolean; newlyCancelled:
   // Pas de nom de professeur en D1 : la grille est assainie avant stockage.
   // Le diff tourne sur les versions assainies (ancienne ligne D1 possiblement
   // brute incluse) pour que les clés restent cohérentes des deux côtés.
-  const clean = stripTeacherNames(tt);
+  const clean = sanitizeEdImport(tt);
   const prev = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
   let prevCancelled = new Map<string, any>();
   if (prev?.payload) {
@@ -751,7 +766,7 @@ interface SyncState {
   newlyCancelled: { label: string; day: string }[];
 }
 
-// Steps 3a-3c — writes the three D1 mirrors (ed_marks, homeworks,
+// Steps 3a-3c — writes the three D1 mirrors (ed_marks, ed_homeworks,
 // ed_timetable) and returns the diff state the notification/task phases
 // need. Pure D1 work: fast enough to be awaited inside a client request.
 async function syncMirrors(env, db, feeds: SyncFeeds) {
@@ -776,7 +791,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
     result.grades = { skipped: grades?.error || "empty or invalid feed" };
   }
 
-  // 3b. Homeworks → homeworks table (signature diff). Task creation and
+// 3b. Homeworks → ed_homeworks table (signature diff). Task creation and
   // updates are deferred to syncTasksAndNotify — they call ai-client-worker
   // and must not block a client-facing request.
   if (homeworks && typeof homeworks === "object" && !homeworks.error && Number(homeworks.code ?? 200) === 200 && homeworks.data) {
@@ -885,61 +900,14 @@ async function syncTasksAndNotify(env, db, state: SyncState) {
   return result;
 }
 
-export async function EDsync(env, opts: { force?: boolean } = {}) {
-  const now = Date.now();
-  if (!opts.force && lastRunAt && now - lastRunAt < MIN_INTERVAL_MS) {
-    return { skipped: "throttled" };
-  }
-  lastRunAt = now;
-
-  const db = env.SCHOOL_DATA;
-  if (!db) return { skipped: "SCHOOL_DATA binding missing" };
-
-  // 1. Warm session — refreshes edToken/edGtk/edTokenTime in the cache.
-  const informations: any = await EDinformations(env, false).catch((e) => ({ error: e?.message }));
-  if (!informations || informations.error || informations.qcm_required) {
-    lastRunAt = 0; // don't throttle retries after a cold session
-    return {
-      skipped: informations?.qcm_required ? "qcm_required" : (informations?.error || "no session"),
-    };
-  }
-
-  const result: any = { warmed: true };
-
-  // 2. Fetch the three feeds in parallel (each is a warm-cache ED call).
-  const [gradesRes, hwRes, ttRes] = await Promise.allSettled([
-    EDgrades(env, informations, true),
-    EDhomeworks(env, informations, true),
-    EDtimetable(env, informations, true),
-  ]);
-
-  const grades: any = gradesRes.status === "fulfilled" ? gradesRes.value : { error: gradesRes.reason?.message };
-  const homeworks: any = hwRes.status === "fulfilled" ? hwRes.value : { error: hwRes.reason?.message };
-  const timetable: any = ttRes.status === "fulfilled" ? ttRes.value : { error: ttRes.reason?.message };
-
-  const { result: mirrorResult, state } = await syncMirrors(env, db, { grades, homeworks, timetable });
-  Object.assign(result, mirrorResult);
-
-  const fin = await syncTasksAndNotify(env, db, state);
-  if (state.hwSynced && result.homeworks) {
-    result.homeworks.tasks = fin.tasks;
-    result.homeworks.updates = fin.updates;
-  }
-  result.notify = fin.notify;
-
-  return result;
-}
-
-// EDsyncImported — sync from RAW ÉcoleDirecte payloads the client fetched
-// itself (iOS URLSession / browser console script). ED blocks worker
-// egress, so re-fetching from here always 403s: the payloads the device
-// already retrieved are converted into the same feed shapes the live
-// pipeline produces, then pushed through the exact same D1 mirrors.
+// EDsyncImported — sync from the filtered ÉcoleDirecte payloads the client
+// fetched itself (iOS URLSession / browser with ED Connect). The worker
+// never logs in or makes a request to the ED API.
 //
 // payloads: {
 //   timetable: raw emploidutemps.awp JSON ({code, data:[…]})
 //   homeworks: raw cahierdetexte.awp JSON ({code, data:{date:[…]}})
-//   grades:    { notes: raw notes.awp JSON, timeline?: raw timeline JSON }
+//   grades:    { notes: raw notes.awp JSON }
 // }
 //
 // waitUntil: when provided (ctx.waitUntil), the D1 mirror writes are still
@@ -950,6 +918,9 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   const db = env.SCHOOL_DATA;
   if (!db) return { skipped: "SCHOOL_DATA binding missing" };
   if (!payloads || typeof payloads !== "object") return { skipped: "no payloads" };
+
+  await ensureMirrorTables(db);
+  payloads = sanitizeEdImport(payloads);
 
   const feeds: SyncFeeds = { grades: null, homeworks: null, timetable: null };
   const result: any = { source: "client_payloads" };

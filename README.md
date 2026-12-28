@@ -1,96 +1,34 @@
 # ed-client-worker
 
-Internal **ÉcoleDirecte** API for the Lumaris account workers.
+Internal **ÉcoleDirecte mirror API** for Lumaris. The worker has no public URL and is reached through the `ED_CLIENT` service binding declared by other Lumaris workers.
 
-This worker owns the whole ÉcoleDirecte session — login, GTK/cookies, token
-cache and the 2FA (QCM) relay — and exposes a small internal API that other
-workers of the same Cloudflare account consume through a **service binding**.
-It has **no public URL** (`workers_dev: false`): it is only reachable via
-`env.ED_CLIENT.fetch(...)`.
+## Data flow
 
-## Consumers
+The website and iOS app authenticate with ÉcoleDirecte directly on the user's device. They send only filtered grades, homework and timetable feeds to `POST /api/ed/import`. This worker validates those feeds and updates the account's `school_data` D1 mirrors. It never logs in to ÉcoleDirecte and never stores a session, GTK, cookie or token.
 
-| Worker | Binding | Usage |
-|---|---|---|
-| `main-client-worker` | `ED_CLIENT` | proxies `/api/ed/*` to the browser (workspace timetable, grades…) and calls `new-grades` from the `check_grades` cron workflow |
+The site and app read the mirrors through the worker. File listing, file transfer and homework completion are performed directly on the device; only useful file metadata and a minimal homework completion flag are synchronized with Lumaris.
 
-## API routes
+## Internal routes
 
-All routes are subpaths of the request URL. Request/response bodies are JSON.
+| Route | Method | Purpose |
+| --- | --- | --- |
+| `/import` | POST | Validate and synchronize filtered client feeds |
+| `/homeworks/done` | POST | Update a mirror from `{ id, done }` |
+| `/grades` | GET | Read synchronized grades |
+| `/averages` | GET | Calculate averages from mirrored grades |
+| `/new-grades` | GET | Read grades marked new by the latest device sync |
+| `/homeworks` | GET | Read synchronized homework |
+| `/timetable` | GET | Read the normalized timetable grid |
+| `/subjects` | GET | Aggregate subjects from mirrored feeds |
 
-| Route | Method | Description |
-|---|---|---|
-| `/info` | GET | Student account info — also performs the login |
-| `/grades` | GET | Grades (`filter: true` header = light payload) |
-| `/averages` | GET | Grade averages |
-| `/new-grades` | GET | Grades since last check (cron workflow) |
-| `/homeworks` | GET | Homework list (`filter: true` = light) |
-| `/homeworks` | POST | `{ id, done }` mark homework done/undone |
-| `/timetable` | GET | Timetable (`filter: true` = 2-week day grid) |
-| `/qcm` | POST | `{ choice }` answer the pending 2FA questionnaire |
+Login, QCM, account identity and file relay routes have been removed.
 
-### 2FA (QCM) flow
+## D1
 
-When ÉcoleDirecte answers login code `250`, the worker **first tries to
-answer the questionnaire automatically** using the account secrets
-(`BORN_DAY` / `BORN_MONTH` / `BORN_YEAR` / `ED_CLASS` / `ED_TEACHER`). If the
-question isn't recognized or the secrets aren't configured, every route
-returns:
+The worker writes `ed_marks`, `ed_homeworks` and `ed_timetable` in `school_data`. Import and read paths filter sensitive identity and credential fields. The updater schema is maintained in `update-client-account/src/database/schema.ts` and `schema.json`.
 
-```json
-{ "qcm_required": true, "question": "…", "propositions": ["…", "…"] }
-```
-
-The caller must relay `question`/`propositions` to the end user, then POST the
-chosen index to `/qcm`. On success the session is cached (~29 min) and the
-original route can be retried.
-
-## Configuration
-
-| Variable | Where | Purpose |
-|---|---|---|
-| `ED_USERNAME` | Worker secret/var | ÉcoleDirecte identifier |
-| `ED_PASSWORD` | Worker secret/var | ÉcoleDirecte password |
-| `BORN_DAY` | Worker secret/var | Birth day — auto-answers "jour de naissance" QCMs |
-| `BORN_MONTH` | Worker secret/var | Birth month — auto-answers "mois de naissance" QCMs |
-| `BORN_YEAR` | Worker secret/var | Birth year — auto-answers "année de naissance" QCMs |
-| `ED_CLASS` | Worker secret/var | Class name — auto-answers "classe" QCMs |
-| `ED_TEACHER` | Worker secret/var | Main teacher name — auto-answers "professeur" QCMs |
-| `USER_AGENT` | optional var | overrides the default `Lumaris-Dashboard/1.0` UA |
-
-Set credentials on the deployed worker (never commit them):
-
-```bash
-wrangler secret put ED_USERNAME
-wrangler secret put ED_PASSWORD
-wrangler secret put BORN_DAY
-wrangler secret put BORN_MONTH
-wrangler secret put BORN_YEAR
-wrangler secret put ED_CLASS
-wrangler secret put ED_TEACHER
-```
-
-Bindings declared in other workers' `wrangler.jsonc` (resolved by
-`update-client-account` at deploy time):
-
-```jsonc
-"services": [{ "binding": "ED_CLIENT", "service": "ed-client-worker" }]
-```
-
-## Layout
-
-```
-src/
-  index.js                     # internal fetch router → EDfunction
-  backend/
-    ecole_directe/             # ED API clients (login, QCM, grades, homeworks, timetable)
-    cache/                     # Cache-API helpers for the ED session/token
-```
+Previous versions could leave `ed_session`, `ed_device` and `ed_imports` tables in existing databases. They are unused by this worker and can be dropped after the code update with the Wrangler commands included in the delivery.
 
 ## Deployment
 
-Deployed by `update-client-account` like every account worker: add an entry
-for `ed-client-worker` → this repository in the updater `CONFIGURATION`, then
-trigger `/api/update-workers`. Service bindings are inherited from
-`wrangler.jsonc` `services` arrays, so `main-client-worker` must declare
-`ED_CLIENT` **before** (or in the same run as) this worker exists.
+`update-client-account` deploys this worker from its `CONFIGURATION`. Keep the `ED_CLIENT` service bindings in `main-client-worker` and `update-client-account`; those callers use mirror reads and do not receive ÉcoleDirecte credentials.
