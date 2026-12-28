@@ -19,7 +19,7 @@ export async function EDhomeworksFromMirrors(env) {
   await ensureMirrorTables(db);
 
   const { results } = await db.prepare(
-    "SELECT id_devoir, date, title, subject, done, raw FROM ed_homeworks " +
+    "SELECT id_devoir, date, title, subject, done, raw, last_seen FROM ed_homeworks " +
     "WHERE deleted = 0 AND raw IS NOT NULL AND raw != '' ORDER BY date"
   ).all();
   if (!results?.length) return null;
@@ -47,9 +47,11 @@ export async function EDhomeworksFromMirrors(env) {
   if (!Object.keys(data).length) return null;
 
   const json = { code: 200, data, _mirror: true };
+  const syncedAt = results.map((row: any) => String(row.last_seen || "")).filter(Boolean).sort().at(-1) || null;
   return {
     ok: true,
     _mirror: true,
+    _synced_at: syncedAt,
     // Forme allégée (filter:true) : les clients lisent `data` directement.
     code: 200,
     data,

@@ -42,6 +42,52 @@ function courseSubject(course) {
   return String(course?.matiereEnseignee || course?.libelleCourt || course?.libelle || course?.intitule ||
     matiere?.libelle || matiere?.nom || (typeof matiere === "string" ? matiere : "Cours"));
 }
+const SCHOOL_BREAK_RE = /\b(?:vacances?|cong[eé]s|jours? f[eé]ri[eé]s?|fermeture(?:s)?)\b/i;
+function schoolBreakLabel(course) {
+  const found = [];
+  const visit = (value, depth = 0) => {
+    if (depth > 3 || found.length >= 12 || value == null) return;
+    if (typeof value === "string") {
+      if (value.length < 240 && SCHOOL_BREAK_RE.test(value)) found.push(value.trim());
+      return;
+    }
+    if (Array.isArray(value)) { for (const child of value.slice(0, 20)) visit(child, depth + 1); return; }
+    if (typeof value === "object") {
+      for (const [key, child] of Object.entries(value)) {
+        if (/^(?:libelle|libelleCourt|libelleLong|intitule|titre|nom|type|description|statut|nature|evenement|matiere|journee)$/i.test(key)) visit(child, depth + 1);
+      }
+    }
+  };
+  visit(course);
+  return found.find((text) => SCHOOL_BREAK_RE.test(text)) || null;
+}
+function dateOnly(value) {
+  const text = civil(value);
+  return /^\d{4}-\d\d-\d\d/.test(text) ? text.slice(0, 10) : "";
+}
+
+/** Périodes explicitement marquées congés/vacances dans le flux ED. */
+export function timetableSchoolBreaksFromPayload(payload, now = new Date(), horizonMonths = 3) {
+  if (Number(payload?.code ?? payload?.json?.code ?? 200) !== 200) return [];
+  const raw = Array.isArray(payload) ? payload : payload?.data ?? payload?.json?.data;
+  const courses = Array.isArray(raw) ? raw : raw?.cours;
+  if (!Array.isArray(courses)) return [];
+  const today = civil(now).slice(0, 10);
+  const end = addCalendarMonths(today, Math.max(1, Number(horizonMonths) || 3));
+  const ranges = new Map();
+  for (const item of courses) {
+    const label = schoolBreakLabel(item);
+    if (!label) continue;
+    const start = dateOnly(item?.dateDebut ?? item?.date_debut ?? item?.date ?? item?.start_date ?? courseStart(item));
+    const finish = dateOnly(item?.dateFin ?? item?.date_fin ?? item?.end_date ?? courseEnd(item)) || start;
+    if (!start || !finish || finish < start || finish < today || start > end) continue;
+    const clippedStart = start < today ? today : start;
+    const clippedEnd = finish > end ? end : finish;
+    const key = `${clippedStart}|${clippedEnd}|${label}`;
+    ranges.set(key, { start: clippedStart, end: clippedEnd, label: label.slice(0, 120) });
+  }
+  return [...ranges.values()].sort((a, b) => a.start.localeCompare(b.start) || a.end.localeCompare(b.end));
+}
 function cancelled(course) {
   const flags = [course?.isAnnule, course?.annule, course?.annulee];
   if (flags.some(value => [true,1,"true","1"].includes(value))) return true;
@@ -105,11 +151,11 @@ export function timetableGridFromPayload(payload: any, now = new Date()) {
     const start = courseStart(c);
     const date = courseDate(c);
     const time = hm(start);
-    if (!date || !time) continue;
+    if (!date) continue;
     const index = (Date.parse(date)-monday)/dayMS;
     if (!Number.isInteger(index)) continue;
     dated++;
-    if (index < 0 || index >= 14) continue;
+    if (!time || index < 0 || index >= 14) continue;
     const week = index < 7 ? out.semaineA : out.semaineB;
     const isAnnule = cancelled(c);
     week[GRID_DAYS[index%7]].push({...c,date,isAnnule,matiereEnseignee:courseSubject(c),horaireDebut:time,horaireFin:hm(courseEnd(c))});
@@ -134,6 +180,7 @@ export function rebaseTimetable(grid, at, now = new Date()) {
     ...result,
     cancelledNext3Months: filterUpcomingCancelledCourses(grid.cancelledNext3Months, now),
     cancellationHorizonMonths: 3,
+    schoolBreaks: Array.isArray(grid.schoolBreaks) ? grid.schoolBreaks : [],
     _mirror:true,
     timetable_at:at,
   };
@@ -164,10 +211,23 @@ export async function timetableSnapshotFromD1(env) {
     }
     if (parsed?.semaineA && parsed?.semaineB) {
       const rebased = rebaseTimetable(parsed,row.created_at);
-      return rebased && {...rebased,cancelledNext3Months:filterUpcomingCancelledCourses(parsed.cancelledNext3Months),cancellationHorizonMonths:3};
+      return rebased && {
+        ...rebased,
+        cancelledNext3Months: filterUpcomingCancelledCourses(parsed.cancelledNext3Months),
+        cancellationHorizonMonths: 3,
+        schoolBreaks: Array.isArray(parsed.schoolBreaks)
+          ? parsed.schoolBreaks
+          : timetableSchoolBreaksFromPayload({ data: parsed.raw ?? parsed }),
+      };
     }
-    const grid = timetableGridFromPayload({ data: parsed?.raw ?? parsed });
-    return grid && {...grid,_mirror:true,timetable_at:row.created_at};
+    const raw = parsed?.raw ?? parsed;
+    const grid = timetableGridFromPayload({ data: raw });
+    return grid && {
+      ...grid,
+      schoolBreaks: timetableSchoolBreaksFromPayload({ data: raw }),
+      _mirror:true,
+      timetable_at:row.created_at,
+    };
   } catch {
     return null;
   }

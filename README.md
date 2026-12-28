@@ -21,6 +21,12 @@ The site and app read the mirrors through the worker. File listing, file transfe
 | `/timetable` | GET | Read the normalized timetable grid |
 | `/subjects` | GET | Aggregate subjects from mirrored feeds |
 
+The normalized timetable snapshot also carries `schoolBreaks`: up to the next
+three months of dated entries explicitly labelled as vacances, congés, jours
+fériés or school closure in the client's ED timetable feed. Older raw snapshots
+are interpreted on read when possible. This metadata is derived from the
+sanitized timetable feed and is not fetched by the worker.
+
 Login, QCM, account identity and file relay routes have been removed.
 
 ## D1

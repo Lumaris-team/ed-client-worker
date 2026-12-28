@@ -4,7 +4,7 @@ import './resolve.mjs';
 
 const { EDaverages, formatEDGrades } = await import('../src/backend/ecole_directe/grades.ts');
 const { enrichHomeworkPayload } = await import('../src/backend/ecole_directe/homeworks.ts');
-const { timetableCancelledCoursesFromPayload, timetableGridFromPayload, rebaseTimetable } = await import('../src/backend/ecole_directe/timetable.ts');
+const { timetableCancelledCoursesFromPayload, timetableGridFromPayload, timetableSchoolBreaksFromPayload, rebaseTimetable } = await import('../src/backend/ecole_directe/timetable.ts');
 const { sanitizeEdImport } = await import('../src/backend/ecole_directe/privacy.ts');
 const { EDhomeworksFromMirrors } = await import('../src/backend/ecole_directe/mirrors.ts');
 const { EDfunction } = await import('../src/backend/ecole_directe/index.ts');
@@ -50,8 +50,8 @@ test('the homework mirror serves the complete stored assignment body back to cli
         async run() { return { success: true }; },
         async first() { return null; },
         async all() {
-          if (sql.startsWith('SELECT id_devoir, date, title, subject, done, raw FROM ed_homeworks')) {
-            return { results: [{ id_devoir: '42', date: '2026-01-19', done: 0, raw }] };
+          if (sql.startsWith('SELECT id_devoir, date, title, subject, done, raw, last_seen FROM ed_homeworks')) {
+            return { results: [{ id_devoir: '42', date: '2026-01-19', title: 'Exercices', subject: 'Maths', done: 0, raw, last_seen: '2026-01-19T08:30:00.000Z' }] };
           }
           return { results: [] };
         },
@@ -62,6 +62,9 @@ test('the homework mirror serves the complete stored assignment body back to cli
   const mirror = await EDhomeworksFromMirrors({ SCHOOL_DATA: db });
   assert.equal(mirror.data['2026-01-19'][0].contenu, 'Calculer x².');
   assert.equal(mirror.data['2026-01-19'][0].aFaire.contenu, 'PHA+Q2FsY3VsZXIgeDwvcD4=');
+  assert.equal(mirror.data['2026-01-19'][0].title, 'Exercices');
+  assert.equal(mirror.data['2026-01-19'][0].matiereEnseignee, 'Maths');
+  assert.equal(mirror._synced_at, '2026-01-19T08:30:00.000Z');
 });
 
 test('timetable normalizer handles Paris Monday, DST and rebases old snapshots', () => {
@@ -95,6 +98,20 @@ test('cancelled courses include the full next three calendar months but keep the
   assert.equal(grid.semaineA.lundi.length, 0);
   assert.deepEqual(cancelled.map(x => x.subject), ['Maths', 'Physique']);
   assert.equal(cancelled[1].date, '2026-06-23');
+});
+
+test('school breaks are extracted only from labelled dated entries within three months', () => {
+  const now = new Date('2026-11-30T12:00:00Z');
+  const payload = { data:{ cours:[
+    { dateDebut:'2026-12-19', dateFin:'2027-01-04', libelle:'Vacances de Noël' },
+    { date:'2027-01-19', libelle:'Congés établissement' },
+    { date:'2027-02-01', libelle:'Mathématiques', statut:'Annulé' },
+    { date:'2027-04-02', libelle:'Vacances de printemps' },
+  ] } };
+  assert.deepEqual(timetableSchoolBreaksFromPayload(payload, now), [
+    { start:'2026-12-19', end:'2027-01-04', label:'Vacances de Noël' },
+    { start:'2027-01-19', end:'2027-01-19', label:'Congés établissement' },
+  ]);
 });
 
 test('import sanitization removes credentials and identity while preserving subject labels and useful dates', () => {

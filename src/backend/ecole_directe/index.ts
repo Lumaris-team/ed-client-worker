@@ -57,7 +57,7 @@ export async function EDfunction(env: any, subpath: string, method: string, head
   if (subpath === "homeworks") {
     const homeworks = await EDhomeworksFromMirrors(env);
     if (!homeworks) return { ok: false, error: "Aucun devoir synchronisé depuis un appareil." };
-    return filter ? { code: 200, data: homeworks.data, _mirror: true } : homeworks;
+    return filter ? { code: 200, data: homeworks.data, _mirror: true, _synced_at: homeworks._synced_at } : homeworks;
   }
   if (subpath === "timetable") {
     const timetable = await timetableSnapshotFromD1(env);
