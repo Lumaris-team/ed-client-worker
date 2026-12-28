@@ -29,6 +29,13 @@ export async function EDhomeworksFromMirrors(env) {
     let devoir: any = null;
     try { devoir = JSON.parse(row.raw); } catch { continue; }
     if (!devoir || typeof devoir !== "object") continue;
+    // Expose the normalized columns alongside the sanitized ED record. The
+    // raw payload may only contain subject IDs, so clients otherwise lose
+    // the readable title and subject that the mirror already resolved.
+    const title = String(row.title || "").trim();
+    const subject = String(row.subject || "").trim();
+    if (title) devoir.title = title;
+    if (subject) devoir.matiereEnseignee = subject;
     const done = Number(row.done) === 1;
     // Le flag « fait » vit dans la colonne done (basculé via EDhomeworksDone)
     // — on le réinjecte dans le devoir brut pour les clients qui le lisent.

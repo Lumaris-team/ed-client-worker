@@ -19,7 +19,7 @@
 import { sanitizeEdImport } from "./privacy.js";
 import { formatEDGrades } from "./grades.js";
 import { enrichHomeworkPayload } from "./homeworks.js";
-import { timetableGridFromPayload } from "./timetable.js";
+import { filterUpcomingCancelledCourses, timetableCancelledCoursesFromPayload, timetableCourseKey, timetableGridFromPayload } from "./timetable.js";
 import { logWarn, logError, errMsg } from "../../log.js";
 
 const PERIODS = ["trimestre1", "trimestre2", "trimestre3", "semestre1", "semestre2", "examen_blanc", "annee"];
@@ -247,47 +247,22 @@ function extractHomeworkFields(devoir) {
 
 // ---------- timetable: cancelled-course diff ----------
 
-// A course entry counts as cancelled when "annul" appears anywhere in its
-// serialized form (statut/libelle/motif field names vary across ED versions).
-function isCancelledCourse(entry: any): boolean {
-  if (!entry || typeof entry !== "object") return false;
-  // ED renvoie `isAnnule` (booléen) sur chaque cours : une regex sur tout le
-  // JSON matchait « isAnnule: false » et marquait tous les cours comme annulés.
-  const flag = entry.isAnnule;
-  return entry.annule === true || entry.annulee === true
-    || flag === true || flag === 1 || flag === "true";
-}
-
-function courseLabel(entry: any): string {
-  return norm(
-    entry?.libelleCourt ?? entry?.libelle ?? entry?.intitule ??
-    entry?.matiere?.libelle ?? entry?.matiere?.nom ?? "Cours"
-  );
-}
-
-// Stable identity across fetches — identifying fields only, so volatile
-// fields (statut text, timestamps) don't break the diff.
-function courseKey(entry: any): string {
-  const pick = (v: any) => norm(typeof v === "object" && v !== null ? (v.libelle ?? v.nom ?? v.id) : v);
-  return [
-    pick(entry?.date), pick(entry?.horaireDebut ?? entry?.debut), pick(entry?.horaireFin ?? entry?.fin),
-    pick(entry?.salle),
-    courseLabel(entry),
-  ].join("|");
-}
-
-// Returns Map<key, {label, day, week}> of cancelled courses in a timetable
-// payload ({semaineA:{lundi:[...]}, semaineB:{...}}).
-function cancelledCourses(tt: any): Map<string, { label: string; day: string; week: string }> {
-  const out = new Map<string, { label: string; day: string; week: string }>();
+// Used only to recognize cancellations already visible in a pre-three-month mirror.
+function cancelledCourses(tt: any): Map<string, any> {
+  const out = new Map<string, any>();
   if (!tt || typeof tt !== "object") return out;
-  for (const [week, grid] of [["A", tt.semaineA], ["B", tt.semaineB]] as const) {
+  for (const grid of [tt.semaineA, tt.semaineB]) {
     if (!grid || typeof grid !== "object") continue;
-    for (const [day, list] of Object.entries<any>(grid)) {
+    for (const list of Object.values<any>(grid)) {
       if (!Array.isArray(list)) continue;
       for (const entry of list) {
-        if (!isCancelledCourse(entry)) continue;
-        out.set(courseKey(entry), { label: courseLabel(entry), day, week });
+        if (entry?.isAnnule !== true && entry?.isAnnule !== 1 && entry?.isAnnule !== "true") continue;
+        out.set(timetableCourseKey(entry), {
+          key: timetableCourseKey(entry), date: entry.date,
+          horaireDebut: entry.horaireDebut, horaireFin: entry.horaireFin,
+          subject: entry.matiereEnseignee || entry.libelle || entry.matiere || "Cours",
+          salle: entry.salle || "", isAnnule: true,
+        });
       }
     }
   }
@@ -724,7 +699,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
 // Stores the timetable snapshot (same single-row format main-client-worker
 // writes) and returns the courses that are NEWLY cancelled vs the previous
 // snapshot — i.e. present+cancelled now, absent-or-not-cancelled before.
-async function syncTimetable(db, tt): Promise<{ stored: boolean; newlyCancelled: { label: string; day: string }[] }> {
+async function syncTimetable(db, tt, cancelledNext3Months: any[] = []): Promise<{ stored: boolean; newlyCancelled: any[]; cancelledCount: number }> {
   await ensureTimetableTable(db);
 
   // Pas de nom de professeur en D1 : la grille est assainie avant stockage.
@@ -733,21 +708,36 @@ async function syncTimetable(db, tt): Promise<{ stored: boolean; newlyCancelled:
   const clean = sanitizeEdImport(tt);
   const prev = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
   let prevCancelled = new Map<string, any>();
+  let hasPreviousSnapshot = false;
+  let hadThreeMonthBaseline = false;
   if (prev?.payload) {
-    try { prevCancelled = cancelledCourses(stripTeacherNames(JSON.parse(prev.payload))); } catch { /* corrupt row */ }
+    try {
+      const previous = stripTeacherNames(JSON.parse(prev.payload));
+      hasPreviousSnapshot = true;
+      hadThreeMonthBaseline = Array.isArray(previous?.cancelledNext3Months);
+      prevCancelled = hadThreeMonthBaseline
+        ? new Map(previous.cancelledNext3Months.filter((item) => item?.key).map((item) => [item.key, item]))
+        : cancelledCourses(previous);
+    } catch { /* corrupt row */ }
   }
+
+  const cleanCancellations = filterUpcomingCancelledCourses(sanitizeEdImport(cancelledNext3Months));
+  const currentCancelled = new Map(cleanCancellations.map((item) => [item.key, item]));
 
   await db.prepare(
     "INSERT INTO ed_timetable (id, payload, created_at) VALUES (1, ?, ?) " +
     "ON CONFLICT(id) DO UPDATE SET payload = excluded.payload, created_at = excluded.created_at"
-  ).bind(JSON.stringify({ semaineA: clean.semaineA, semaineB: clean.semaineB, weekStart:clean.weekStart }), new Date().toISOString()).run();
+  ).bind(JSON.stringify({
+    semaineA: clean.semaineA, semaineB: clean.semaineB, weekStart:clean.weekStart,
+    cancelledNext3Months: cleanCancellations, cancellationHorizonMonths:3,
+  }), new Date().toISOString()).run();
 
-  const nowCancelled = cancelledCourses(clean);
-  const newlyCancelled: { label: string; day: string }[] = [];
-  for (const [key, info] of nowCancelled) {
-    if (!prevCancelled.has(key)) newlyCancelled.push({ label: info.label, day: info.day });
-  }
-  return { stored: true, newlyCancelled };
+  // The first import after upgrading from the two-week mirror is a baseline,
+  // not a real-time cancellation event; avoid sending a burst of old alerts.
+  const newlyCancelled = hasPreviousSnapshot && hadThreeMonthBaseline
+    ? [...currentCancelled].filter(([key]) => !prevCancelled.has(key)).map(([, item]) => item)
+    : [];
+  return { stored: true, newlyCancelled, cancelledCount:cleanCancellations.length };
 }
 
 // ---------- main entry ----------
@@ -756,6 +746,7 @@ interface SyncFeeds {
   grades?: any;
   homeworks?: any;
   timetable?: any;
+  cancelledNext3Months?: any[];
 }
 
 interface SyncState {
@@ -763,7 +754,7 @@ interface SyncState {
   gradesSeeding: boolean;
   hwChanged: any[];
   hwSynced: boolean;
-  newlyCancelled: { label: string; day: string }[];
+  newlyCancelled: any[];
 }
 
 // Steps 3a-3c — writes the three D1 mirrors (ed_marks, ed_homeworks,
@@ -775,7 +766,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
     freshGrades: [], gradesSeeding: false,
     hwChanged: [], hwSynced: false, newlyCancelled: [],
   };
-  const { grades, homeworks, timetable } = feeds;
+  const { grades, homeworks, timetable, cancelledNext3Months } = feeds;
 
   // 3a. Grades → ed_marks + notification payload.
   if (grades && typeof grades === "object" && !grades.error && (grades.trimestre1 || grades.trimestre2 || grades.trimestre3 || grades.semestre1 || grades.semestre2 || grades.annee || grades.examen_blanc)) {
@@ -810,8 +801,8 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
   // 3c. Timetable → ed_timetable snapshot + cancelled-course diff.
   if (timetable && typeof timetable === "object" && !timetable._mirror && !timetable.error && timetable.semaineA && timetable.semaineB) {
     try {
-      const t = await syncTimetable(db, timetable);
-      result.timetable = { stored: t.stored, cancelled: t.newlyCancelled.length };
+      const t = await syncTimetable(db, timetable, cancelledNext3Months);
+      result.timetable = { stored: t.stored, cancelled: t.cancelledCount, newlyCancelled: t.newlyCancelled.length };
       state.newlyCancelled = t.newlyCancelled;
     } catch (e) {
       result.timetable = { error: e?.message };
@@ -879,7 +870,8 @@ async function syncTasksAndNotify(env, db, state: SyncState) {
     });
   }
   if (newlyCancelled.length > 0) {
-    const lines = newlyCancelled.slice(0, 8).map((c) => `${c.label} — ${c.day}`);
+    const lines = newlyCancelled.slice(0, 8).map((c) =>
+      `${c.subject || c.label || "Cours"} — ${c.date || c.day || "date à venir"}${c.horaireDebut ? ` à ${c.horaireDebut}` : ""}`);
     if (newlyCancelled.length > 8) lines.push(`… et ${newlyCancelled.length - 8} autre${newlyCancelled.length - 8 > 1 ? "s" : ""}`);
     notifications.push({
       title: newlyCancelled.length === 1 ? "Cours annulé" : `${newlyCancelled.length} cours annulés`,
@@ -922,7 +914,7 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   await ensureMirrorTables(db);
   payloads = sanitizeEdImport(payloads);
 
-  const feeds: SyncFeeds = { grades: null, homeworks: null, timetable: null };
+  const feeds: SyncFeeds = { grades: null, homeworks: null, timetable: null, cancelledNext3Months: [] };
   const result: any = { source: "client_payloads" };
 
   const notesJson = payloads?.grades?.notes ?? (payloads?.grades?.data?.notes ? payloads.grades : null);
@@ -937,6 +929,7 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   const hwPayload = payloads?.homeworks;
   if (Number(hwPayload?.code ?? 200) === 200 && hwPayload?.data) feeds.homeworks = enrichHomeworkPayload(hwPayload);
   feeds.timetable = timetableGridFromPayload(payloads?.timetable);
+  feeds.cancelledNext3Months = timetableCancelledCoursesFromPayload(payloads?.timetable);
 
   const { result: mirrorResult, state } = await syncMirrors(env, db, feeds);
   Object.assign(result, mirrorResult);
