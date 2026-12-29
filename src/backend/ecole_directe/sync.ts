@@ -19,7 +19,7 @@
 import { sanitizeEdImport } from "./privacy.js";
 import { formatEDGrades } from "./grades.js";
 import { enrichHomeworkPayload } from "./homeworks.js";
-import { filterUpcomingCancelledCourses, timetableCancelledCoursesFromPayload, timetableCourseKey, timetableGridFromPayload, timetableSchoolBreaksFromPayload } from "./timetable.js";
+import { filterUpcomingCancelledCourses, filterUpcomingModifiedCourses, timetableCancelledCoursesFromPayload, timetableCoursesNext3MonthsFromPayload, timetableModifiedCoursesFromSnapshots, timetableCourseKey, timetableGridFromPayload, timetableSchoolBreaksFromPayload } from "./timetable.js";
 import { logWarn, logError, errMsg } from "../../log.js";
 
 const PERIODS = ["trimestre1", "trimestre2", "trimestre3", "semestre1", "semestre2", "examen_blanc", "annee"];
@@ -699,7 +699,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
 // Stores the timetable snapshot (same single-row format main-client-worker
 // writes) and returns the courses that are NEWLY cancelled vs the previous
 // snapshot — i.e. present+cancelled now, absent-or-not-cancelled before.
-async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBreaks: any[] = []): Promise<{ stored: boolean; newlyCancelled: any[]; cancelledCount: number }> {
+async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBreaks: any[] = [], coursesNext3Months: any[] = []): Promise<{ stored: boolean; newlyCancelled: any[]; cancelledCount: number; modifiedCount: number }> {
   await ensureTimetableTable(db);
 
   // Pas de nom de professeur en D1 : la grille est assainie avant stockage.
@@ -708,6 +708,8 @@ async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBre
   const clean = sanitizeEdImport(tt);
   const prev = await db.prepare("SELECT payload FROM ed_timetable WHERE id = 1").first();
   let prevCancelled = new Map<string, any>();
+  let prevCourses: any[] = [];
+  let prevModified: any[] = [];
   let hasPreviousSnapshot = false;
   let hadThreeMonthBaseline = false;
   if (prev?.payload) {
@@ -715,6 +717,8 @@ async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBre
       const previous = stripTeacherNames(JSON.parse(prev.payload));
       hasPreviousSnapshot = true;
       hadThreeMonthBaseline = Array.isArray(previous?.cancelledNext3Months);
+      prevCourses = Array.isArray(previous?.coursesNext3Months) ? previous.coursesNext3Months : [];
+      prevModified = Array.isArray(previous?.modifiedNext3Months) ? previous.modifiedNext3Months : [];
       prevCancelled = hadThreeMonthBaseline
         ? new Map(previous.cancelledNext3Months.filter((item) => item?.key).map((item) => [item.key, item]))
         : cancelledCourses(previous);
@@ -723,6 +727,10 @@ async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBre
 
   const cleanCancellations = filterUpcomingCancelledCourses(sanitizeEdImport(cancelledNext3Months));
   const currentCancelled = new Map(cleanCancellations.map((item) => [item.key, item]));
+  const cleanCourses = sanitizeEdImport(Array.isArray(coursesNext3Months) ? coursesNext3Months : []);
+  const cleanModifications = filterUpcomingModifiedCourses(
+    sanitizeEdImport(timetableModifiedCoursesFromSnapshots(prevCourses, cleanCourses, prevModified)),
+  );
 
   await db.prepare(
     "INSERT INTO ed_timetable (id, payload, created_at) VALUES (1, ?, ?) " +
@@ -730,6 +738,7 @@ async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBre
   ).bind(JSON.stringify({
     semaineA: clean.semaineA, semaineB: clean.semaineB, weekStart:clean.weekStart,
     cancelledNext3Months: cleanCancellations, cancellationHorizonMonths:3,
+    coursesNext3Months: cleanCourses, modifiedNext3Months: cleanModifications, modificationHorizonMonths:3,
     schoolBreaks: Array.isArray(schoolBreaks) ? schoolBreaks : [],
   }), new Date().toISOString()).run();
 
@@ -738,7 +747,7 @@ async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBre
   const newlyCancelled = hasPreviousSnapshot && hadThreeMonthBaseline
     ? [...currentCancelled].filter(([key]) => !prevCancelled.has(key)).map(([, item]) => item)
     : [];
-  return { stored: true, newlyCancelled, cancelledCount:cleanCancellations.length };
+  return { stored: true, newlyCancelled, cancelledCount:cleanCancellations.length, modifiedCount:cleanModifications.length };
 }
 
 // ---------- main entry ----------
@@ -748,6 +757,7 @@ interface SyncFeeds {
   homeworks?: any;
   timetable?: any;
   cancelledNext3Months?: any[];
+  coursesNext3Months?: any[];
   schoolBreaks?: any[];
 }
 
@@ -768,7 +778,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
     freshGrades: [], gradesSeeding: false,
     hwChanged: [], hwSynced: false, newlyCancelled: [],
   };
-  const { grades, homeworks, timetable, cancelledNext3Months, schoolBreaks } = feeds;
+  const { grades, homeworks, timetable, cancelledNext3Months, coursesNext3Months, schoolBreaks } = feeds;
 
   // 3a. Grades → ed_marks + notification payload.
   if (grades && typeof grades === "object" && !grades.error && (grades.trimestre1 || grades.trimestre2 || grades.trimestre3 || grades.semestre1 || grades.semestre2 || grades.annee || grades.examen_blanc)) {
@@ -803,8 +813,8 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
   // 3c. Timetable → ed_timetable snapshot + cancelled-course diff.
   if (timetable && typeof timetable === "object" && !timetable._mirror && !timetable.error && timetable.semaineA && timetable.semaineB) {
     try {
-      const t = await syncTimetable(db, timetable, cancelledNext3Months, schoolBreaks);
-      result.timetable = { stored: t.stored, cancelled: t.cancelledCount, newlyCancelled: t.newlyCancelled.length };
+      const t = await syncTimetable(db, timetable, cancelledNext3Months, schoolBreaks, coursesNext3Months);
+      result.timetable = { stored: t.stored, cancelled: t.cancelledCount, newlyCancelled: t.newlyCancelled.length, modified: t.modifiedCount };
       state.newlyCancelled = t.newlyCancelled;
     } catch (e) {
       result.timetable = { error: e?.message };
@@ -916,7 +926,7 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   await ensureMirrorTables(db);
   payloads = sanitizeEdImport(payloads);
 
-  const feeds: SyncFeeds = { grades: null, homeworks: null, timetable: null, cancelledNext3Months: [], schoolBreaks: [] };
+  const feeds: SyncFeeds = { grades: null, homeworks: null, timetable: null, cancelledNext3Months: [], coursesNext3Months: [], schoolBreaks: [] };
   const result: any = { source: "client_payloads" };
 
   const notesJson = payloads?.grades?.notes ?? (payloads?.grades?.data?.notes ? payloads.grades : null);
@@ -932,6 +942,7 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
   if (Number(hwPayload?.code ?? 200) === 200 && hwPayload?.data) feeds.homeworks = enrichHomeworkPayload(hwPayload);
   feeds.timetable = timetableGridFromPayload(payloads?.timetable);
   feeds.cancelledNext3Months = timetableCancelledCoursesFromPayload(payloads?.timetable);
+  feeds.coursesNext3Months = timetableCoursesNext3MonthsFromPayload(payloads?.timetable);
   feeds.schoolBreaks = timetableSchoolBreaksFromPayload(payloads?.timetable);
 
   const { result: mirrorResult, state } = await syncMirrors(env, db, feeds);

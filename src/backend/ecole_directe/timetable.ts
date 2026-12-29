@@ -95,6 +95,136 @@ function cancelled(course) {
     .some(value => typeof value === "string" && /annul/i.test(value) && !/\b(?:non|pas)\s+annul/i.test(value));
 }
 
+function modified(course) {
+  const flags = [course?.isModifie, course?.modifie, course?.modifiee, course?.modified, course?.isModified];
+  if (flags.some(value => [true, 1, "true", "1"].includes(value))) return true;
+  return [course?.statut, course?.status, course?.libelleStatut, course?.etat]
+    .some(value => typeof value === "string" && /modifi/i.test(value) && !/(?:non|pas)\s+modifi/i.test(value));
+}
+
+function courseIdentity(course, date, subject) {
+  const id = course?.idCours ?? course?.id_cours ?? course?.idSeance ?? course?.id_seance ??
+    course?.idEvenement ?? course?.id_evenement ?? course?.id;
+  if (id !== undefined && id !== null && String(id).trim()) return { key: `id:${String(id).trim()}`, kind: "id" };
+  return { key: `date-subject:${date}|${subject.toLocaleLowerCase("fr-FR")}`, kind: "date-subject" };
+}
+
+function courseRoom(course) {
+  const value = course?.salle;
+  return String(value && typeof value === "object" ? value.libelle ?? value.nom ?? "" : value ?? "").trim();
+}
+
+function rawCourses(payload) {
+  if (Number(payload?.code ?? payload?.json?.code ?? 200) !== 200) return [];
+  const raw = Array.isArray(payload) ? payload : payload?.data ?? payload?.json?.data;
+  const courses = Array.isArray(raw) ? raw : raw?.cours;
+  return Array.isArray(courses) ? courses : [];
+}
+
+/** Privacy-safe course summaries used to detect timetable edits over the whole three-month feed. */
+export function timetableCoursesNext3MonthsFromPayload(payload, now = new Date(), horizonMonths = 3) {
+  const today = civil(now).slice(0, 10);
+  const end = addCalendarMonths(today, Math.max(1, Number(horizonMonths) || 3));
+  return rawCourses(payload).flatMap(course => {
+    const date = courseDate(course);
+    if (!date || date < today || date > end) return [];
+    const subject = courseSubject(course).trim() || "Cours";
+    const identity = courseIdentity(course, date, subject);
+    const fallbackKey = `date-subject:${date}|${subject.toLocaleLowerCase("fr-FR")}`;
+    return [{
+      key: identity.key,
+      identityKind: identity.kind,
+      fallbackKey,
+      date,
+      horaireDebut: hm(courseStart(course)),
+      horaireFin: hm(courseEnd(course)),
+      subject,
+      salle: courseRoom(course),
+      isAnnule: cancelled(course),
+      isModifie: modified(course),
+    }];
+  }).sort((a, b) => a.date.localeCompare(b.date) || a.horaireDebut.localeCompare(b.horaireDebut) || a.subject.localeCompare(b.subject));
+}
+
+function uniqueCourseIndex(courses, identityKind, keyField = "key") {
+  const counts = new Map();
+  for (const course of courses) {
+    if (identityKind && course?.identityKind !== identityKind) continue;
+    const key = course?.[keyField];
+    if (!key) continue;
+    counts.set(key, (counts.get(key) || 0) + 1);
+  }
+  const out = new Map();
+  for (const course of courses) {
+    if (identityKind && course?.identityKind !== identityKind) continue;
+    const key = course?.[keyField];
+    if (key && counts.get(key) === 1) out.set(key, course);
+  }
+  return out;
+}
+
+const MODIFIED_FIELDS = [
+  ["date", "date"], ["horaireDebut", "horaireDebut"], ["horaireFin", "horaireFin"],
+  ["subject", "subject"], ["salle", "salle"], ["isAnnule", "isAnnule"],
+];
+
+/**
+ * Compare successive full-range snapshots and retain detected edits until the course date
+ * leaves the three-month window. Fallback date+subject matches are used only when unique.
+ */
+export function timetableModifiedCoursesFromSnapshots(previousCourses, currentCourses, previousChanges = [], now = new Date(), horizonMonths = 3) {
+  const today = civil(now).slice(0, 10);
+  const end = addCalendarMonths(today, Math.max(1, Number(horizonMonths) || 3));
+  const prevById = uniqueCourseIndex(Array.isArray(previousCourses) ? previousCourses : [], "id");
+  const currById = uniqueCourseIndex(Array.isArray(currentCourses) ? currentCourses : [], "id");
+  const prevByFallback = uniqueCourseIndex(Array.isArray(previousCourses) ? previousCourses : [], null, "fallbackKey");
+  const currByFallback = uniqueCourseIndex(Array.isArray(currentCourses) ? currentCourses : [], null, "fallbackKey");
+  const next = new Map();
+
+  for (const current of Array.isArray(currentCourses) ? currentCourses : []) {
+    if (!current?.key || current.date < today || current.date > end) continue;
+    const previous = current.identityKind === "id" ? prevById.get(current.key) : null;
+    const matched = previous || (currByFallback.get(current.fallbackKey) === current ? prevByFallback.get(current.fallbackKey) : null);
+    const changedFields = matched
+      ? MODIFIED_FIELDS.filter(([field]) => String(matched[field] ?? "") !== String(current[field] ?? "")).map(([, field]) => field)
+      : [];
+    if (!changedFields.length && !current.isModifie) continue;
+    const old = matched ? {
+      date: matched.date, horaireDebut: matched.horaireDebut, horaireFin: matched.horaireFin,
+      subject: matched.subject, salle: matched.salle, isAnnule: !!matched.isAnnule,
+    } : null;
+    const after = {
+      date: current.date, horaireDebut: current.horaireDebut, horaireFin: current.horaireFin,
+      subject: current.subject, salle: current.salle, isAnnule: !!current.isAnnule,
+    };
+    next.set(current.key, {
+      key: current.key,
+      date: current.date,
+      subject: current.subject,
+      horaireDebut: current.horaireDebut,
+      horaireFin: current.horaireFin,
+      salle: current.salle,
+      before: old,
+      after,
+      changedFields,
+      isModifie: !!current.isModifie,
+    });
+  }
+
+  for (const item of Array.isArray(previousChanges) ? previousChanges : []) {
+    if (!item?.key || !/^\d{4}-\d\d-\d\d$/.test(String(item.date || "")) || item.date < today || item.date > end) continue;
+    if (!next.has(item.key)) next.set(item.key, item);
+  }
+  return [...next.values()].sort((a, b) => a.date.localeCompare(b.date) || String(a.horaireDebut || "").localeCompare(String(b.horaireDebut || "")));
+}
+
+export function filterUpcomingModifiedCourses(courses, now = new Date(), horizonMonths = 3) {
+  if (!Array.isArray(courses)) return [];
+  const today = civil(now).slice(0, 10);
+  const end = addCalendarMonths(today, Math.max(1, Number(horizonMonths) || 3));
+  return courses.filter(course => /^\d{4}-\d\d-\d\d$/.test(String(course?.date || "")) && course.date >= today && course.date <= end);
+}
+
 export function timetableCourseKey(course) {
   const pick = value => String(typeof value === "object" && value !== null
     ? (value.libelle ?? value.nom ?? value.id ?? "") : value ?? "").trim();
@@ -180,6 +310,8 @@ export function rebaseTimetable(grid, at, now = new Date()) {
     ...result,
     cancelledNext3Months: filterUpcomingCancelledCourses(grid.cancelledNext3Months, now),
     cancellationHorizonMonths: 3,
+    modifiedNext3Months: filterUpcomingModifiedCourses(grid.modifiedNext3Months, now),
+    modificationHorizonMonths: 3,
     schoolBreaks: Array.isArray(grid.schoolBreaks) ? grid.schoolBreaks : [],
     _mirror:true,
     timetable_at:at,
@@ -215,6 +347,8 @@ export async function timetableSnapshotFromD1(env) {
         ...rebased,
         cancelledNext3Months: filterUpcomingCancelledCourses(parsed.cancelledNext3Months),
         cancellationHorizonMonths: 3,
+        modifiedNext3Months: filterUpcomingModifiedCourses(parsed.modifiedNext3Months),
+        modificationHorizonMonths: 3,
         schoolBreaks: Array.isArray(parsed.schoolBreaks)
           ? parsed.schoolBreaks
           : timetableSchoolBreaksFromPayload({ data: parsed.raw ?? parsed }),
@@ -224,6 +358,10 @@ export async function timetableSnapshotFromD1(env) {
     const grid = timetableGridFromPayload({ data: raw });
     return grid && {
       ...grid,
+      cancelledNext3Months: timetableCancelledCoursesFromPayload({ data: raw }),
+      modifiedNext3Months: filterUpcomingModifiedCourses(parsed?.modifiedNext3Months),
+      cancellationHorizonMonths: 3,
+      modificationHorizonMonths: 3,
       schoolBreaks: timetableSchoolBreaksFromPayload({ data: raw }),
       _mirror:true,
       timetable_at:row.created_at,

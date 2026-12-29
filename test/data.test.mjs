@@ -4,7 +4,7 @@ import './resolve.mjs';
 
 const { EDaverages, formatEDGrades } = await import('../src/backend/ecole_directe/grades.ts');
 const { enrichHomeworkPayload } = await import('../src/backend/ecole_directe/homeworks.ts');
-const { timetableCancelledCoursesFromPayload, timetableGridFromPayload, timetableSchoolBreaksFromPayload, rebaseTimetable } = await import('../src/backend/ecole_directe/timetable.ts');
+const { timetableCancelledCoursesFromPayload, timetableCoursesNext3MonthsFromPayload, timetableModifiedCoursesFromSnapshots, timetableGridFromPayload, timetableSchoolBreaksFromPayload, timetableSnapshotFromD1, rebaseTimetable } = await import('../src/backend/ecole_directe/timetable.ts');
 const { sanitizeEdImport } = await import('../src/backend/ecole_directe/privacy.ts');
 const { EDhomeworksFromMirrors } = await import('../src/backend/ecole_directe/mirrors.ts');
 const { EDfunction } = await import('../src/backend/ecole_directe/index.ts');
@@ -100,6 +100,86 @@ test('cancelled courses include the full next three calendar months but keep the
   assert.equal(cancelled[1].date, '2026-06-23');
 });
 
+test('modified courses compare full-range snapshots, retain changes, and honor explicit ED flags', () => {
+  const now = new Date('2026-03-22T23:30:00Z');
+  const priorPayload = { data:{ cours:[
+    { idCours: 17, date:'2026-05-04', horaireDebut:'08:00', horaireFin:'09:00', matiereEnseignee:'Maths', salle:'B12' },
+    { date:'2026-05-05', horaireDebut:'10:00', horaireFin:'11:00', matiereEnseignee:'Anglais', isModifie:true },
+    { date:'2026-07-01', horaireDebut:'11:00', horaireFin:'12:00', matiereEnseignee:'Hors fenêtre', idCours: 19 },
+  ] } };
+  const currentPayload = { data:{ cours:[
+    { idCours: 17, date:'2026-05-04', horaireDebut:'09:00', horaireFin:'10:00', matiereEnseignee:'Maths', salle:'C21' },
+    { date:'2026-05-05', horaireDebut:'10:00', horaireFin:'11:00', matiereEnseignee:'Anglais', isModifie:true },
+    { date:'2026-07-01', horaireDebut:'11:00', horaireFin:'12:00', matiereEnseignee:'Hors fenêtre', idCours: 19 },
+  ] } };
+  const prior = timetableCoursesNext3MonthsFromPayload(priorPayload, now);
+  const current = timetableCoursesNext3MonthsFromPayload(currentPayload, now);
+  assert.equal(prior.length, 2);
+  const changes = timetableModifiedCoursesFromSnapshots(prior, current, [], now);
+  assert.equal(changes.length, 2);
+  assert.deepEqual(changes[0].changedFields, ['horaireDebut', 'horaireFin', 'salle']);
+  assert.equal(changes[0].before.horaireDebut, '08:00');
+  assert.equal(changes[0].after.horaireDebut, '09:00');
+  assert.deepEqual(changes[1].changedFields, []);
+  assert.equal(changes[1].isModifie, true);
+  assert.equal(timetableModifiedCoursesFromSnapshots(current, current, changes, now).length, 2);
+});
+
+test('ambiguous fallback timetable identities are not reported as guessed changes', () => {
+  const now = new Date('2026-03-22T23:30:00Z');
+  const prior = timetableCoursesNext3MonthsFromPayload({ data:{ cours:[
+    { date:'2026-04-02', horaireDebut:'08:00', horaireFin:'09:00', matiereEnseignee:'Maths' },
+    { date:'2026-04-02', horaireDebut:'10:00', horaireFin:'11:00', matiereEnseignee:'Maths' },
+  ] } }, now);
+  const current = timetableCoursesNext3MonthsFromPayload({ data:{ cours:[
+    { date:'2026-04-02', horaireDebut:'09:00', horaireFin:'10:00', matiereEnseignee:'Maths' },
+    { date:'2026-04-02', horaireDebut:'11:00', horaireFin:'12:00', matiereEnseignee:'Maths' },
+  ] } }, now);
+  assert.deepEqual(timetableModifiedCoursesFromSnapshots(prior, current, [], now), []);
+});
+
+test('a unique date and subject still match when ED regenerates a course identifier', () => {
+  const now = new Date('2026-03-22T23:30:00Z');
+  const prior = timetableCoursesNext3MonthsFromPayload({ data:{ cours:[
+    { idCours: 20, date:'2026-04-03', horaireDebut:'08:00', horaireFin:'09:00', matiereEnseignee:'Physique' },
+  ] } }, now);
+  const current = timetableCoursesNext3MonthsFromPayload({ data:{ cours:[
+    { idCours: 21, date:'2026-04-03', horaireDebut:'09:00', horaireFin:'10:00', matiereEnseignee:'Physique' },
+  ] } }, now);
+  const changes = timetableModifiedCoursesFromSnapshots(prior, current, [], now);
+  assert.equal(changes.length, 1);
+  assert.deepEqual(changes[0].changedFields, ['horaireDebut', 'horaireFin']);
+});
+
+test('the D1 timetable endpoint includes the stored modified-course list', async () => {
+  const day = (date) => new Intl.DateTimeFormat('sv-SE', { timeZone:'Europe/Paris', dateStyle:'short' }).format(date);
+  const future = new Date(Date.now() + 30 * 86400000);
+  const stale = new Date(Date.now() - 3 * 86400000);
+  const currentDay = day(new Date());
+  const [year, month, date] = currentDay.split('-').map(Number);
+  const mondayDate = new Date(Date.UTC(year, month - 1, date));
+  mondayDate.setUTCDate(mondayDate.getUTCDate() - ((mondayDate.getUTCDay() + 6) % 7));
+  const days = ['lundi', 'mardi', 'mercredi', 'jeudi', 'vendredi', 'samedi', 'dimanche'];
+  const emptyWeek = Object.fromEntries(days.map(name => [name, []]));
+  const payload = JSON.stringify({
+    weekStart: mondayDate.toISOString().slice(0, 10), semaineA: emptyWeek, semaineB: emptyWeek,
+    modifiedNext3Months: [
+      { key:'id:1', date:day(future), subject:'Maths', horaireDebut:'09:00', before:{ horaireDebut:'08:00' }, after:{ horaireDebut:'09:00' } },
+      { key:'id:2', date:day(stale), subject:'Anglais', horaireDebut:'10:00' },
+    ],
+  });
+  const db = { prepare(sql) {
+    return {
+      bind() { return this; },
+      async run() { return { success:true }; },
+      async first() { return sql.includes('SELECT payload') ? { payload, created_at:new Date().toISOString() } : null; },
+    };
+  } };
+  const result = await timetableSnapshotFromD1({ SCHOOL_DATA:db });
+  assert.deepEqual(result.modifiedNext3Months.map(item => item.key), ['id:1']);
+  assert.equal(result.modifiedNext3Months[0].before.horaireDebut, '08:00');
+});
+
 test('school breaks are extracted only from labelled dated entries within three months', () => {
   const now = new Date('2026-11-30T12:00:00Z');
   const payload = { data:{ cours:[
@@ -121,11 +201,12 @@ test('import sanitization removes credentials and identity while preserving subj
     username:'identifiant', idCompte:17, nomProf:'Professeur',
     homeworks:{ data:{ '2026-12-01':[{ aFaire:{ contenu:'devoir', commentaires:[{ auteur:'Nom privé', message:'privé' }] } }] } },
     grades:{ notes:[{ commentaire:'Commentaire scolaire utile' }] },
-    timetable:{ data:[{ date:'2026-12-01', enseignant:'Professeur', matiere:{ nom:'Mathématiques', id:8 } }] },
+    timetable:{ data:[{ date:'2026-12-01', enseignant:'Professeur', matiere:{ nom:'Mathématiques', id:8 }, salle:{ nom:'B12' } }] },
   });
   assert.deepEqual(Object.keys(cleaned).sort(), ['grades', 'homeworks', 'timetable']);
   assert.equal(cleaned.timetable.data[0].date, '2026-12-01');
   assert.equal(cleaned.timetable.data[0].matiere.nom, 'Mathématiques');
+  assert.equal(cleaned.timetable.data[0].salle.nom, 'B12');
   assert.equal(cleaned.timetable.data[0].enseignant, undefined);
   assert.equal(cleaned.username, undefined);
   assert.equal(cleaned.idCompte, undefined);
