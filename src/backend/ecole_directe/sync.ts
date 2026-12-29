@@ -67,6 +67,7 @@ async function ensureMarksTable(db) {
 }
 
 let hwReady = false;
+let homeworkSyncQueueReady = false;
 let legacyHomeworkRowsSanitized = false;
 let legacyTimetableSanitized = false;
 async function ensureHomeworksTable(db) {
@@ -94,6 +95,16 @@ async function ensureHomeworksTable(db) {
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_ed_homeworks_deleted ON ed_homeworks(deleted)").run();
   await db.prepare("CREATE INDEX IF NOT EXISTS idx_ed_homeworks_date ON ed_homeworks(date)").run();
   hwReady = true;
+}
+
+async function ensureHomeworkSyncQueueTable(db) {
+  if (homeworkSyncQueueReady) return;
+  await db.prepare(`CREATE TABLE IF NOT EXISTS ed_homework_sync_queue (
+    id_devoir TEXT PRIMARY KEY NOT NULL,
+    done INTEGER NOT NULL,
+    updated_at TEXT NOT NULL
+  )`).run();
+  homeworkSyncQueueReady = true;
 }
 
 async function sanitizeLegacyHomeworks(db) {
@@ -144,6 +155,7 @@ async function ensureTimetableTable(db) {
 export async function ensureMirrorTables(db) {
   await ensureMarksTable(db);
   await ensureHomeworksTable(db);
+  await ensureHomeworkSyncQueueTable(db);
   await ensureTimetableTable(db);
   await sanitizeLegacyHomeworks(db);
   await sanitizeLegacyTimetable(db);
@@ -342,6 +354,11 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
   const seen = flattenHomeworks(payload);
   if (seen.size === 0) return { skipped_empty: 1 };
 
+  const { results: pendingRows = [] } = await db.prepare(
+    "SELECT id_devoir, done FROM ed_homework_sync_queue"
+  ).all();
+  const pendingDone = new Map<string, number>((pendingRows || []).map((row: any) => [String(row.id_devoir), Number(row.done) === 1 ? 1 : 0]));
+
   const { results: existingRows } = await db.prepare("SELECT * FROM ed_homeworks").all();
   const existing = new Map<string, any>((existingRows || []).map((r: any) => [String(r.id_devoir), r]));
 
@@ -358,6 +375,7 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
     const signature = await sha256Hex(stableStringify(cleanDevoir));
     const contentSig = await sha256Hex(stableStringify(stripDoneFlags(cleanDevoir)));
     const fields = extractHomeworkFields(cleanDevoir);
+    const doneToStore = pendingDone.has(id) ? pendingDone.get(id) : fields.done;
     // Le JSON brut persisté est assaini (pas de nom de professeur en D1) ;
     // les signatures restent calculées sur l'objet complet pour ne pas
     // invalider le diff existant.
@@ -371,7 +389,7 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
             first_seen, last_seen, last_changed, raw, task_change_sig)
          VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0, ?, ?, ?, ?, ?)`
       ).bind(id, date ?? null, signature, contentSig, fields.title, fields.subject,
-             fields.done, now, now, now, rawJson, contentSig));
+             doneToStore, now, now, now, rawJson, contentSig));
       stats.inserted++;
       fresh.push({ id, date: date ?? null, fields, devoir: cleanDevoir });
       continue;
@@ -403,7 +421,7 @@ async function syncHomeworks(db, payload): Promise<Record<string, any>> {
          WHERE id_devoir = ?`
       ).bind(date ?? null, signature, contentSig, prevRawJson,
              fields.title, fields.subject,
-             fields.done, now, now, rawJson, resetTaskSig, id));
+             doneToStore, now, now, rawJson, resetTaskSig, id));
       if (wasDeleted) stats.restored++; else stats.modified++;
       if (contentChanged || wasDeleted) {
         changed.push({ id, kind: wasDeleted ? "restored" : "modified", date: date ?? null, fields });

@@ -219,6 +219,10 @@ export function timetableModifiedCoursesFromSnapshots(previousCourses, currentCo
 }
 
 export function filterUpcomingModifiedCourses(courses, now = new Date(), horizonMonths = 3) {
+  return filterUpcomingCourses(courses, now, horizonMonths);
+}
+
+export function filterUpcomingCourses(courses, now = new Date(), horizonMonths = 3) {
   if (!Array.isArray(courses)) return [];
   const today = civil(now).slice(0, 10);
   const end = addCalendarMonths(today, Math.max(1, Number(horizonMonths) || 3));
@@ -310,6 +314,7 @@ export function rebaseTimetable(grid, at, now = new Date()) {
     ...result,
     cancelledNext3Months: filterUpcomingCancelledCourses(grid.cancelledNext3Months, now),
     cancellationHorizonMonths: 3,
+    coursesNext3Months: filterUpcomingCourses(grid.coursesNext3Months, now),
     modifiedNext3Months: filterUpcomingModifiedCourses(grid.modifiedNext3Months, now),
     modificationHorizonMonths: 3,
     schoolBreaks: Array.isArray(grid.schoolBreaks) ? grid.schoolBreaks : [],
@@ -359,6 +364,7 @@ export async function timetableSnapshotFromD1(env) {
     return grid && {
       ...grid,
       cancelledNext3Months: timetableCancelledCoursesFromPayload({ data: raw }),
+      coursesNext3Months: timetableCoursesNext3MonthsFromPayload({ data: raw }),
       modifiedNext3Months: filterUpcomingModifiedCourses(parsed?.modifiedNext3Months),
       cancellationHorizonMonths: 3,
       modificationHorizonMonths: 3,

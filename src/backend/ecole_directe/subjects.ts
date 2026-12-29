@@ -83,8 +83,15 @@ function walk(node, out, map, source, depth = 0) {
     for (const item of node) walk(item, out, map, source, depth + 1);
     return;
   }
-  if (source === "timetable" && node.libelle && !node.matiereEnseignee && (node.horaireDebut || node.start))
-    collect(out,map,null,null,node.libelle,source);
+  if (source === "timetable" && (node.horaireDebut || node.horaireFin || node.start || node.end)) {
+    const rawSubject = node.matiereEnseignee || node.libelleCourt || node.libelle || node.intitule || node.matiere;
+    const name = rawSubject && typeof rawSubject === "object"
+      ? rawSubject.libelle || rawSubject.nom || rawSubject.name
+      : rawSubject;
+    if (typeof name === "string" && normName(name) && normName(name).toLocaleLowerCase("fr-FR") !== "cours") {
+      collect(out, map, null, null, name, source);
+    }
+  }
   // Native ED matière record (idMatiere / codeMatiere / libelleMatiere).
   if (
     node.idMatiere !== undefined ||
@@ -212,6 +219,19 @@ export async function EDsubjectsFromMirrors(env) {
         ? parsed
         : { data: parsed?.raw ?? parsed };
       walk(grid, out, map, "timetable");
+      // The persisted three-month snapshot has a normalized `subject` field;
+      // include it too because some ED timetable rows expose no semaineA/B
+      // entries after normalization.
+      for (const listName of ["coursesNext3Months", "cancelledNext3Months", "modifiedNext3Months"]) {
+        const courses = parsed?.[listName];
+        if (!Array.isArray(courses)) continue;
+        for (const course of courses) {
+          const subject = String(course?.subject ?? "").trim();
+          if (subject && subject.toLocaleLowerCase("fr-FR") !== "cours") {
+            collect(out, map, null, null, subject, "timetable");
+          }
+        }
+      }
     }
   } catch (e: any) {
     warnings.push(`timetable: ${e?.message || e}`);

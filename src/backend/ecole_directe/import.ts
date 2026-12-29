@@ -3,6 +3,41 @@ import { sanitizeEdImport } from "./privacy.js";
 
 const MAX_IMPORT_BYTES = 4_000_000;
 
+function parseEmbeddedJSON(value: any) {
+  let current = value;
+  for (let depth = 0; depth < 2 && typeof current === "string"; depth++) {
+    const text = current.trim();
+    if (!text || !["{", "[", "\""].some((prefix) => text.startsWith(prefix))) break;
+    try { current = JSON.parse(text); }
+    catch { break; }
+  }
+  return current;
+}
+
+function normalizeFeedData(value: any) {
+  const parsed = parseEmbeddedJSON(value);
+  if (!parsed || typeof parsed !== "object") return value;
+  const feed = { ...parsed };
+  if (typeof feed.data === "string") {
+    const data = parseEmbeddedJSON(feed.data);
+    if (data && typeof data === "object") feed.data = sanitizeEdImport(data);
+  }
+  return feed;
+}
+
+/** ED sometimes encodes its `data` object as JSON text instead of JSON. */
+export function normalizeEdImportPayloads(value: any) {
+  const payloads = sanitizeEdImport(value);
+  if (!payloads || typeof payloads !== "object" || Array.isArray(payloads)) return payloads;
+  for (const key of ["timetable", "homeworks"]) {
+    if (payloads[key] !== undefined) payloads[key] = normalizeFeedData(payloads[key]);
+  }
+  if (payloads.grades && typeof payloads.grades === "object" && payloads.grades.notes !== undefined) {
+    payloads.grades.notes = normalizeFeedData(payloads.grades.notes);
+  }
+  return payloads;
+}
+
 function usableFeed(payloads: any) {
   const notes = payloads?.grades?.notes;
   return {
@@ -14,7 +49,7 @@ function usableFeed(payloads: any) {
 
 /** POST /import body: { payloads: { grades?, homeworks?, timetable? } }. */
 export async function EDimportPayloads(env: any, body: any, ctx: any = null) {
-  const payloads = sanitizeEdImport(body?.payloads);
+  const payloads = normalizeEdImportPayloads(body?.payloads);
   if (!payloads || typeof payloads !== "object" || Array.isArray(payloads)) {
     throw new Error("Données ÉcoleDirecte invalides.");
   }

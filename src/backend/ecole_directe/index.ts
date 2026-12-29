@@ -15,10 +15,43 @@ export async function EDfunction(env: any, subpath: string, method: string, head
     const db = env.SCHOOL_DATA;
     if (!db) return { error: "Données ÉcoleDirecte indisponibles." };
     await ensureMirrorTables(db);
-    const result = await db.prepare("UPDATE ed_homeworks SET done = ?, is_new = 1, last_changed = CURRENT_TIMESTAMP WHERE id_devoir = ?")
+    await db.prepare("UPDATE ed_homeworks SET done = ?, is_new = 1, last_changed = CURRENT_TIMESTAMP WHERE id_devoir = ?")
       .bind(body.done ? 1 : 0, id).run();
-    if (!Number(result?.meta?.changes || 0)) return { error: "Devoir absent du miroir ÉcoleDirecte." };
-    return { ok: true, done: body.done };
+    await db.prepare("DELETE FROM ed_homework_sync_queue WHERE id_devoir = ? AND done = ?")
+      .bind(id, body.done ? 1 : 0).run();
+    const pending = await db.prepare("SELECT done FROM ed_homework_sync_queue WHERE id_devoir = ?").bind(id).first();
+    if (pending) {
+      await db.prepare("UPDATE ed_homeworks SET done = ? WHERE id_devoir = ?")
+        .bind(Number(pending.done) === 1 ? 1 : 0, id).run();
+    }
+    return { ok: true, done: body.done, pending: !!pending };
+  }
+  if (subpath === "homeworks/queue-done" && method === "POST") {
+    const id = String(body?.id ?? "");
+    if (!/^[1-9]\d{0,14}$/.test(id) || ![true, false].includes(body?.done)) return { error: "Devoir invalide." };
+    const db = env.SCHOOL_DATA;
+    if (!db) return { error: "Données ÉcoleDirecte indisponibles." };
+    await ensureMirrorTables(db);
+    const done = body.done ? 1 : 0;
+    await db.prepare(`INSERT INTO ed_homework_sync_queue (id_devoir, done, updated_at)
+      VALUES (?, ?, ?)
+      ON CONFLICT(id_devoir) DO UPDATE SET done = excluded.done, updated_at = excluded.updated_at`)
+      .bind(id, done, new Date().toISOString()).run();
+    await db.prepare("UPDATE ed_homeworks SET done = ?, is_new = 1, last_changed = CURRENT_TIMESTAMP WHERE id_devoir = ?")
+      .bind(done, id).run();
+    return { ok: true, queued: true, done: body.done };
+  }
+
+  if (subpath === "homeworks/pending" && method === "GET") {
+    const db = env.SCHOOL_DATA;
+    if (!db) return { error: "Données ÉcoleDirecte indisponibles." };
+    await ensureMirrorTables(db);
+    const { results = [] } = await db.prepare(
+      "SELECT id_devoir, done, updated_at FROM ed_homework_sync_queue ORDER BY updated_at, id_devoir LIMIT 500"
+    ).all();
+    return { ok: true, homeworks: results.map((row: any) => ({
+      id: String(row.id_devoir), done: Number(row.done) === 1, updated_at: row.updated_at,
+    })) };
   }
 
   if (method !== "GET") return { error: "Méthode non prise en charge." };

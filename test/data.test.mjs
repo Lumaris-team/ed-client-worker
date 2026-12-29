@@ -8,6 +8,7 @@ const { timetableCancelledCoursesFromPayload, timetableCoursesNext3MonthsFromPay
 const { sanitizeEdImport } = await import('../src/backend/ecole_directe/privacy.ts');
 const { EDhomeworksFromMirrors } = await import('../src/backend/ecole_directe/mirrors.ts');
 const { EDfunction } = await import('../src/backend/ecole_directe/index.ts');
+const { EDimportPayloads, normalizeEdImportPayloads } = await import('../src/backend/ecole_directe/import.ts');
 
 test('ED grades normalize decimals, keep zeros and omit excluded notes and metadata', () => {
   const notes = [{ valeur:'7,5', noteSur:10, coef:2 }, { valeur:0, coef:1 },
@@ -65,6 +66,54 @@ test('the homework mirror serves the complete stored assignment body back to cli
   assert.equal(mirror.data['2026-01-19'][0].title, 'Exercices');
   assert.equal(mirror.data['2026-01-19'][0].matiereEnseignee, 'Maths');
   assert.equal(mirror._synced_at, '2026-01-19T08:30:00.000Z');
+});
+
+test('homework completion queue keeps the newest desired state until the device acknowledges it', async () => {
+  const queue = new Map();
+  const mirror = new Map();
+  const db = { prepare(sql) {
+    let args = [];
+    return {
+      bind(...values) { args = values; return this; },
+      async run() {
+        if (sql.startsWith('INSERT INTO ed_homework_sync_queue')) {
+          queue.set(String(args[0]), { id_devoir: String(args[0]), done: Number(args[1]), updated_at: args[2] });
+        } else if (sql.startsWith('UPDATE ed_homeworks SET done =')) {
+          mirror.set(String(args[1]), Number(args[0]));
+        } else if (sql.startsWith('DELETE FROM ed_homework_sync_queue')) {
+          const current = queue.get(String(args[0]));
+          if (current?.done === Number(args[1])) queue.delete(String(args[0]));
+        }
+        return { success: true, meta: { changes: 1 } };
+      },
+      async first() {
+        if (sql.startsWith('SELECT done FROM ed_homework_sync_queue')) return queue.get(String(args[0])) ?? null;
+        return null;
+      },
+      async all() {
+        if (sql.startsWith('SELECT id_devoir, done, updated_at FROM ed_homework_sync_queue')) {
+          return { results: [...queue.values()] };
+        }
+        return { results: [] };
+      },
+    };
+  } };
+  const env = { SCHOOL_DATA: db };
+  const headers = new Headers();
+  assert.deepEqual(await EDfunction(env, 'homeworks/queue-done', 'POST', headers, { id: '42', done: true }),
+    { ok: true, queued: true, done: true });
+  await EDfunction(env, 'homeworks/queue-done', 'POST', headers, { id: '42', done: false });
+  const pending = await EDfunction(env, 'homeworks/pending', 'GET', headers, null);
+  assert.equal(pending.homeworks.length, 1);
+  assert.equal(pending.homeworks[0].done, false);
+
+  const staleAck = await EDfunction(env, 'homeworks/done', 'POST', headers, { id: '42', done: true });
+  assert.equal(staleAck.pending, true);
+  const finalAck = await EDfunction(env, 'homeworks/done', 'POST', headers, { id: '42', done: false });
+  assert.equal(finalAck.pending, false);
+  assert.equal(mirror.get('42'), 0);
+  assert.equal((await EDfunction(env, 'homeworks/pending', 'GET', headers, null)).homeworks.length, 0);
+  assert.match((await EDfunction(env, 'homeworks/queue-done', 'POST', headers, { id: '42', done: 'true' })).error, /invalide/);
 });
 
 test('timetable normalizer handles Paris Monday, DST and rebases old snapshots', () => {
@@ -163,6 +212,10 @@ test('the D1 timetable endpoint includes the stored modified-course list', async
   const emptyWeek = Object.fromEntries(days.map(name => [name, []]));
   const payload = JSON.stringify({
     weekStart: mondayDate.toISOString().slice(0, 10), semaineA: emptyWeek, semaineB: emptyWeek,
+    coursesNext3Months: [
+      { key:'course:1', date:day(future), horaireDebut:'09:00', subject:'Maths' },
+      { key:'course:2', date:day(stale), horaireDebut:'10:00', subject:'Anglais' },
+    ],
     modifiedNext3Months: [
       { key:'id:1', date:day(future), subject:'Maths', horaireDebut:'09:00', before:{ horaireDebut:'08:00' }, after:{ horaireDebut:'09:00' } },
       { key:'id:2', date:day(stale), subject:'Anglais', horaireDebut:'10:00' },
@@ -176,6 +229,7 @@ test('the D1 timetable endpoint includes the stored modified-course list', async
     };
   } };
   const result = await timetableSnapshotFromD1({ SCHOOL_DATA:db });
+  assert.deepEqual(result.coursesNext3Months.map(item => item.key), ['course:1']);
   assert.deepEqual(result.modifiedNext3Months.map(item => item.key), ['id:1']);
   assert.equal(result.modifiedNext3Months[0].before.horaireDebut, '08:00');
 });
@@ -213,6 +267,28 @@ test('import sanitization removes credentials and identity while preserving subj
   assert.equal(cleaned.nomProf, undefined);
   assert.equal(cleaned.homeworks.data['2026-12-01'][0].aFaire.commentaires, undefined);
   assert.equal(cleaned.grades.notes[0].commentaire, 'Commentaire scolaire utile');
+});
+
+test('ED import decodes JSON-text data feeds and keeps timetable available', async () => {
+  const payloads = normalizeEdImportPayloads({
+    timetable: {
+      code: 200,
+      data: JSON.stringify({ cours: [
+        { date: '2026-12-30', horaireDebut: '09:00', horaireFin: '10:00', matiere: { nom: 'Mathématiques' }, enseignant: 'Professeur' },
+      ] }),
+    },
+    homeworks: { code: 200, data: JSON.stringify({ '2026-12-30': [{ aFaire: { idDevoir: 42, contenu: 'Calculer x².' } }] }) },
+    grades: { notes: { code: 200, data: JSON.stringify({ notes: [{ libelleMatiere: 'Mathématiques' }] }) } },
+  });
+  assert.equal(Array.isArray(payloads.timetable.data.cours), true);
+  assert.equal(payloads.timetable.data.cours[0].enseignant, undefined);
+  assert.equal(payloads.homeworks.data['2026-12-30'][0].aFaire.idDevoir, 42);
+  assert.equal(payloads.grades.notes.data.notes[0].libelleMatiere, 'Mathématiques');
+
+  const result = await EDimportPayloads({}, { payloads });
+  assert.equal(result.imported.timetable, true);
+  assert.equal(result.imported.homeworks, true);
+  assert.equal(result.imported.grades, true);
 });
 
 test('server no longer exposes login, token warmth, QCM or file relay endpoints', async () => {

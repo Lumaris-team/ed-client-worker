@@ -6,14 +6,16 @@ Internal **ÉcoleDirecte mirror API** for Lumaris. The worker has no public URL 
 
 The website and iOS app authenticate with ÉcoleDirecte directly on the user's device. They send only filtered grades, homework and timetable feeds to `POST /api/ed/import`. This worker validates those feeds and updates the account's `school_data` D1 mirrors. It never logs in to ÉcoleDirecte and never stores a session, GTK, cookie or token.
 
-The site and app read the mirrors through the worker. File listing, file transfer and homework completion are performed directly on the device; only useful file metadata and a minimal homework completion flag are synchronized with Lumaris.
+The site and app read the mirrors through the worker. File listing and file transfer happen directly on the device. Homework completion is also written directly when the device has an ED session; otherwise the desired state is queued in D1 and applied by the iPhone during its next ED sync.
 
 ## Internal routes
 
 | Route | Method | Purpose |
 | --- | --- | --- |
 | `/import` | POST | Validate and synchronize filtered client feeds |
-| `/homeworks/done` | POST | Update a mirror from `{ id, done }` |
+| `/homeworks/done` | POST | Acknowledge a device write and refresh the mirror from `{ id, done }` |
+| `/homeworks/queue-done` | POST | Save a desired homework state for the next device sync |
+| `/homeworks/pending` | GET | Read queued homework states for the iPhone sync |
 | `/grades` | GET | Read synchronized grades |
 | `/averages` | GET | Calculate averages from mirrored grades |
 | `/new-grades` | GET | Read grades marked new by the latest device sync |
