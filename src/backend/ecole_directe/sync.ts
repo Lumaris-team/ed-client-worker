@@ -283,7 +283,7 @@ function cancelledCourses(tt: any): Map<string, any> {
 
 // ---------- push relay (crons-client-worker owns APNs/FCM secrets) ----------
 
-async function notify(env, payload: { title: string; body: string; click?: string }) {
+async function notify(env, payload: { title: string; body: string; click?: string; kind?: string; id?: string; exclude?: string }) {
   if (!env.CRONS) return { skipped: "CRONS binding missing" };
   try {
     const res = await env.CRONS.fetch("https://crons.internal/run?job=notify", {
@@ -717,7 +717,7 @@ async function drainHomeworkTaskUpdates(env, db): Promise<any> {
 // Stores the timetable snapshot (same single-row format main-client-worker
 // writes) and returns the courses that are NEWLY cancelled vs the previous
 // snapshot — i.e. present+cancelled now, absent-or-not-cancelled before.
-async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBreaks: any[] = [], coursesNext3Months: any[] = []): Promise<{ stored: boolean; newlyCancelled: any[]; cancelledCount: number; modifiedCount: number }> {
+async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBreaks: any[] = [], coursesNext3Months: any[] = []): Promise<{ stored: boolean; newlyCancelled: any[]; newlyModified: any[]; cancelledCount: number; modifiedCount: number }> {
   await ensureTimetableTable(db);
 
   // Pas de nom de professeur en D1 : la grille est assainie avant stockage.
@@ -765,7 +765,15 @@ async function syncTimetable(db, tt, cancelledNext3Months: any[] = [], schoolBre
   const newlyCancelled = hasPreviousSnapshot && hadThreeMonthBaseline
     ? [...currentCancelled].filter(([key]) => !prevCancelled.has(key)).map(([, item]) => item)
     : [];
-  return { stored: true, newlyCancelled, cancelledCount:cleanCancellations.length, modifiedCount:cleanModifications.length };
+  // Same baseline rule for replaced/moved courses. Cancellations already have
+  // their own alert, and an edit seen in the previous snapshot stays quiet.
+  const previousEdits = new Map(prevModified.filter((item) => item?.key)
+    .map((item) => [item.key, stableStringify(item.after ?? null)]));
+  const newlyModified = hasPreviousSnapshot && prevCourses.length > 0
+    ? cleanModifications.filter((item) => item?.after?.isAnnule !== true &&
+        previousEdits.get(item.key) !== stableStringify(item.after ?? null))
+    : [];
+  return { stored: true, newlyCancelled, newlyModified, cancelledCount:cleanCancellations.length, modifiedCount:cleanModifications.length };
 }
 
 // ---------- main entry ----------
@@ -785,6 +793,7 @@ interface SyncState {
   hwChanged: any[];
   hwSynced: boolean;
   newlyCancelled: any[];
+  newlyModified: any[];
 }
 
 // Steps 3a-3c — writes the three D1 mirrors (ed_marks, ed_homeworks,
@@ -794,7 +803,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
   const result: any = {};
   const state: SyncState = {
     freshGrades: [], gradesSeeding: false,
-    hwChanged: [], hwSynced: false, newlyCancelled: [],
+    hwChanged: [], hwSynced: false, newlyCancelled: [], newlyModified: [],
   };
   const { grades, homeworks, timetable, cancelledNext3Months, coursesNext3Months, schoolBreaks } = feeds;
 
@@ -834,6 +843,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
       const t = await syncTimetable(db, timetable, cancelledNext3Months, schoolBreaks, coursesNext3Months);
       result.timetable = { stored: t.stored, cancelled: t.cancelledCount, newlyCancelled: t.newlyCancelled.length, modified: t.modifiedCount };
       state.newlyCancelled = t.newlyCancelled;
+      state.newlyModified = t.newlyModified;
     } catch (e) {
       result.timetable = { error: e?.message };
     }
@@ -847,7 +857,7 @@ async function syncMirrors(env, db, feeds: SyncFeeds) {
 // Task drains + step 4 notifications — the slow part (AI enrichment calls
 // to ai-client-worker, APNs relay). Runs inline for cron/live syncs, in
 // ctx.waitUntil for client-driven imports.
-async function syncTasksAndNotify(env, db, state: SyncState) {
+async function syncTasksAndNotify(env, db, state: SyncState, notifications: any[], excludeToken = "") {
   const result: any = {};
 
   // Lumaris tasks for brand-new devoirs, then push modifications/deletions
@@ -857,7 +867,20 @@ async function syncTasksAndNotify(env, db, state: SyncState) {
     result.updates = await drainHomeworkTaskUpdates(env, db);
   }
 
-  const { freshGrades, gradesSeeding, hwChanged, newlyCancelled } = state;
+  if (notifications.length > 0) {
+    result.notify = [];
+    for (const n of notifications) {
+      result.notify.push(await notify(env, excludeToken ? { ...n, exclude: excludeToken } : n));
+    }
+  } else {
+    result.notify = { skipped: "no new events" };
+  }
+
+  return result;
+}
+
+async function buildNotifications(state: SyncState): Promise<any[]> {
+  const { freshGrades, gradesSeeding, hwChanged, newlyCancelled, newlyModified } = state;
   const notifications: any[] = [];
   if (!gradesSeeding && freshGrades.length > 0) {
     const lines = freshGrades.slice(0, 8).map((f) => {
@@ -910,16 +933,25 @@ async function syncTasksAndNotify(env, db, state: SyncState) {
     });
   }
 
-  if (notifications.length > 0) {
-    result.notify = [];
-    for (const n of notifications) {
-      result.notify.push(await notify(env, n));
-    }
-  } else {
-    result.notify = { skipped: "no new events" };
+  if (newlyModified.length > 0) {
+    const lines = newlyModified.slice(0, 8).map((c) =>
+      `${c.subject || "Cours"} — ${c.date || "date à venir"}${c.horaireDebut ? ` à ${c.horaireDebut}` : ""}${c.salle ? ` · ${c.salle}` : ""}`);
+    if (newlyModified.length > 8) lines.push(`… et ${newlyModified.length - 8} autre${newlyModified.length - 8 > 1 ? "s" : ""}`);
+    notifications.push({
+      title: newlyModified.length === 1 ? "Cours modifié" : `${newlyModified.length} cours modifiés`,
+      body: lines.join("\n"),
+      click: "lumaris://emploi-du-temps",
+    });
   }
 
-  return result;
+  // Stable id: a device never shows the same event twice, whether it found it
+  // during its own import or received it by push.
+  const kinds = { "lumaris://notes": "marks", "lumaris://homeworks": "homeworks", "lumaris://emploi-du-temps": "courses" };
+  return Promise.all(notifications.map(async (n) => ({
+    ...n,
+    kind: kinds[n.click] || "other",
+    id: `${kinds[n.click] || "other"}-${(await sha256Hex(`${n.title}\n${n.body}`)).slice(0, 40)}`,
+  })));
 }
 
 // EDsyncImported — sync from the filtered ÉcoleDirecte payloads the client
@@ -936,7 +968,7 @@ async function syncTasksAndNotify(env, db, state: SyncState) {
 // awaited (fast) but task creation + notifications run in the background —
 // the AI enrich calls must not push the client-facing request past its
 // HTTP timeout.
-export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>) => void) | null = null) {
+export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>) => void) | null = null, originToken = "") {
   const db = env.SCHOOL_DATA;
   if (!db) return { skipped: "SCHOOL_DATA binding missing" };
   if (!payloads || typeof payloads !== "object") return { skipped: "no payloads" };
@@ -965,9 +997,12 @@ export async function EDsyncImported(env, payloads, waitUntil: ((p: Promise<any>
 
   const { result: mirrorResult, state } = await syncMirrors(env, db, feeds);
   Object.assign(result, mirrorResult);
+  // Returned to the importing device so it can show its own alerts at once.
+  const events = await buildNotifications(state);
+  result.events = events;
 
   const finish = async () => {
-    const fin = await syncTasksAndNotify(env, db, state);
+    const fin = await syncTasksAndNotify(env, db, state, events, originToken);
     if (state.hwSynced && result.homeworks) {
       result.homeworks.tasks = fin.tasks;
       result.homeworks.updates = fin.updates;

@@ -58,6 +58,8 @@ export async function EDimportPayloads(env: any, body: any, ctx: any = null) {
 
   const feeds = usableFeed(payloads);
   if (!Object.values(feeds).some(Boolean)) throw new Error("Aucune donnée ÉcoleDirecte exploitable.");
-  const sync = await EDsyncImported(env, payloads, ctx?.waitUntil ? (promise) => ctx.waitUntil(promise) : null);
+  // Push token of the importing device: it is skipped by the push relay.
+  const originToken = /^[0-9a-f]{32,200}$/i.test(String(body?.origin_token || "")) ? String(body.origin_token) : "";
+  const sync = await EDsyncImported(env, payloads, ctx?.waitUntil ? (promise) => ctx.waitUntil(promise) : null, originToken);
   return { ok: true, imported: feeds, sync };
 }
