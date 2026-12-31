@@ -22,7 +22,11 @@ async function handle(request: Request, env: any, ctx: any) {
     return Response.json(result, { status, headers: JSON_HEADERS });
   } catch (error: any) {
     logWarn("ed.import.rejected", { path: subpath, error: String(error?.message || "invalid import").slice(0, 120) });
-    return Response.json({ error: String(error?.message || "Import ÉcoleDirecte indisponible.").slice(0, 180) }, {
+    // Import rules are written for the student; runtime and database errors are not.
+    const message = String(error?.message || "");
+    const internal = !message || (error instanceof Error && error.name !== "Error") ||
+      /D1_|SQLITE|no such (?:table|column)|undefined|is not |cannot |binding/i.test(message);
+    return Response.json({ error: internal ? "Import ÉcoleDirecte indisponible." : message.slice(0, 180) }, {
       status: /trop volumineux/.test(String(error?.message)) ? 413 : 400,
       headers: JSON_HEADERS,
     });
